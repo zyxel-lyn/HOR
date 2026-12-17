@@ -23,6 +23,8 @@ First functional MVP release.
 - UAT OMP-ONLY (9/9) and UAT INTEGRATED (8/8): PASS.
 
 ### Known issues
-- AC6 (REA write-isolation runtime proof): **BLOCKED** by the PowerShell
-  execution policy for the OMP account. Static verification passed.
+- AC6: **static PASS** (ACL audit of 14,940 REA objects: Read & Execute
+  only, no write/delete grant), **runtime BLOCKED** by the Restricted
+  PowerShell execution policy for the OMP account. Static results are not
+  runtime proof.
 - Windows-only; Linux and macOS untested.
