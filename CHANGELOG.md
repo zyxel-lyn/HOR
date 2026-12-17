@@ -24,7 +24,9 @@ First functional MVP release.
 
 ### Known issues
 - AC6: **static PASS** (ACL audit of 14,940 REA objects: Read & Execute
-  only, no write/delete grant), **runtime BLOCKED** by the Restricted
-  PowerShell execution policy for the OMP account. Static results are not
-  runtime proof.
+  only) and **runtime PASS** (write attempt by the OMP account denied with
+  `ERROR_ACCESS_DENIED`, win32 5, no probe left).
+- AC6 artifact defect: `ac6.identity.txt` is written before the identity value
+  is assigned, so it is 0 bytes. Identity remains evidenced by the JSON record
+  and stage log. Fix pending.
 - Windows-only; Linux and macOS untested.

@@ -2,7 +2,8 @@
 
 **Multi-Agent Orchestration Framework integrating Hermes, Oh My Pi, and REA.**
 
-First functional MVP. Windows-only, alpha quality.
+First functional MVP. Windows-only, alpha quality. This is **not** a
+production-hardened release: no production testing has been performed.
 
 ## What works
 
@@ -13,6 +14,8 @@ First functional MVP. Windows-only, alpha quality.
 | End-to-end HOR chain | PASS |
 | Routing logic + unit tests | PASS (10 tests) |
 | Persistent routing across sessions | PASS (`skills.auto_load`) |
+| AC6 static (REA write-isolation ACL) | PASS (14,940 objects, Read & Execute only) |
+| AC6 runtime (write attempt denied) | PASS (`ERROR_ACCESS_DENIED`, no probe left) |
 
 ## Install
 
@@ -36,10 +39,10 @@ described in `docs/INSTALL_ROUTING.md`.
 ## Known limitations
 
 - **Windows only.** Linux and macOS are untested.
-- **AC6 is BLOCKED**: the runtime proof that the REA installation rejects
-  writes from the OMP account could not complete because the PowerShell
-  execution policy for that account denies script execution. Static
-  verification passed. Do not treat write-isolation as fully validated.
+- **AC6 evidence defect:** `ac6.identity.txt` is 0 bytes because the helper
+  writes it before the identity value is assigned. The actual identity is
+  still recorded in `ac6.api.json` and the stage log, so the runtime verdict is
+  unaffected, but the artifact itself is incomplete. Fix pending.
 - Routing is heuristic (keyword based).
 - `omp.cmd` resolves Bun from `%USERPROFILE%`, so another account must call
   `bun.exe` by absolute path.

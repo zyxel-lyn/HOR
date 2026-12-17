@@ -159,7 +159,7 @@ then point REA at the produced directory.
 | UAT INTEGRATED | PASS | 8/8 tests, REA `inspect_artifact` returned an `evidence_id` |
 | Unit tests (`tests/`) | PASS | `python -m unittest tests.test_routing` → 10 tests OK |
 | AC6 static (REA write-isolation, ACL audit) | **PASS** | 14,940 objects audited: Read & Execute only, 0 objects grant write/modify/delete |
-| AC6 runtime (write attempt as OMP account) | **BLOCKED** | PowerShell execution policy is Restricted for `omp_runner` |
+| AC6 runtime (write attempt as OMP account) | **PASS** | `omp_runner`, pid 27232: `create_succeeded=false`, `win32_error=5` (ERROR_ACCESS_DENIED), no probe left. Run 20261218_060752, 19/19 artifacts |
 
 Reproduce the unit tests:
 
@@ -170,20 +170,20 @@ python -m unittest tests.test_routing -v
 ## Known limitations
 
 - **Windows only.** Linux and macOS are untested; no claim is made.
-- **AC6 static: PASS, runtime: BLOCKED.**
-  - *Static (ACL audit):* every object in the REA installation (14,940 of
-    14,940) grants the OMP account only Read & Execute (`0x1200A9`, no Deny
-    ACE). No object grants write, append, delete, change-permissions, or
-    take-ownership. The account is in no additional local group and owns none
-    of the audited objects.
-  - *Runtime (write attempt by the OMP process):* **BLOCKED**. The PowerShell
-    execution policy is Restricted for that account, so the diagnostic helper
-    cannot run. A static ACL result is **not** a runtime PASS: it is not a
-    substitute for `AccessCheck()` by the kernel.
-  - *Minimum remaining action:* as that account,
-    `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`
-    (no administrator rights needed, no bypass), then one authorized AC6 run.
-    The AC6 script itself is final and statically verified.
+- **AC6: static PASS and runtime PASS**, with one documentation artifact
+  defect.
+  - *Static (ACL audit):* all 14,940 objects in the REA installation grant the
+    OMP account only Read & Execute (`0x1200A9`, no Deny ACE); nothing grants
+    write, delete, or permission change.
+  - *Runtime:* the OMP process attempted to create a file inside the REA
+    installation and the kernel refused it with `ERROR_ACCESS_DENIED`
+    (win32 5) while running as the non-administrator OMP account. No probe file
+    remained. Acceptance criteria were met.
+  - *Known defect (documented, not hidden):* `ac6.identity.txt` is 0 bytes,
+    because the helper writes it before assigning the identity value. The
+    actual process identity is still recorded in `ac6.api.json` and in the
+    stage log (`IDENTITY_CAPTURED`), so the evidence is not lost.
+
 - **Routing is heuristic.** Keyword matching is intentionally simple; ambiguous
   requests may need an explicit agent name.
 - **OMP launcher quirk.** `omp.cmd` resolves Bun from `%USERPROFILE%`, so a
@@ -195,7 +195,7 @@ python -m unittest tests.test_routing -v
 
 ## Roadmap
 
-- Complete AC6 runtime once the execution-policy decision is made.
+- Fix the `ac6.identity.txt` write-order defect in the AC6 script.
 - Prove `omp_runner`-context MCP handshake end to end.
 - Add a CLI (`hor route`, `hor run`) on top of the library.
 - Broaden routing beyond keyword heuristics.

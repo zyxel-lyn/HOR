@@ -37,15 +37,17 @@ accounts**. The boundaries that currently apply:
 
 ## Known security limitations
 
-- **AC6: static PASS, runtime BLOCKED.**
+- **AC6: static PASS, runtime PASS.**
   - *Static:* an ACL audit of all 14,940 objects in the REA installation shows
     the OMP account holds only Read & Execute (`0x1200A9`) with no Deny ACE;
     nothing grants write, delete, or permission change.
-  - *Runtime:* not proven. The PowerShell execution policy is Restricted for
-    that account, so the write-attempt diagnostic cannot execute. Static ACL
-    evidence is not a runtime PASS.
-  - Until the runtime check passes, do not claim full write-isolation
-    validation.
+  - *Runtime:* a write attempt by that non-administrator account against the
+    REA installation was refused by the kernel with `ERROR_ACCESS_DENIED`
+    (win32 5), and no probe file remained.
+  - *Residual:* `ac6.identity.txt` is 0 bytes due to a write-order defect in
+    the helper; identity is still evidenced by the JSON record and stage log.
+  - HOR is still a functional MVP, not production-hardened: no production
+    testing has been performed.
 - Account isolation is **account-level, not kernel-level**. It is not a sandbox:
   the OMP process can still reach anything the `omp_runner` account can reach.
 - The OMP agent runs shell commands as part of its work. A prompt-level
