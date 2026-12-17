@@ -1,0 +1,55 @@
+# Security Policy
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 0.1.x-alpha | Yes (best effort) |
+
+HOR is an alpha research/engineering project. It has not undergone a formal
+security audit.
+
+## Reporting a vulnerability
+
+Open a private security advisory on the GitHub repository, or contact the
+maintainer directly. Please do not file a public issue for an unfixed
+vulnerability. Include:
+
+- affected component and version,
+- a minimal reproduction,
+- the impact you observed.
+
+## Security model and boundaries
+
+HOR orchestrates agents that run **on the same machine under different Windows
+accounts**. The boundaries that currently apply:
+
+- The OMP account (`omp_runner`) is a standard user with **no administrator
+  rights** and no membership in local groups beyond the built-in ones.
+- REA's installation directory grants that account **Read & Execute only**; it
+  is not writable.
+- HOR never asks for, stores, or prints passwords. The user types their own
+  credentials through the local Windows authentication prompt.
+- Provider credentials live in the agent's own configuration (for example
+  `models.yml`), never in this repository.
+- There is no automatic provider fallback: a failing provider is reported, not
+  silently replaced.
+
+## Known security limitations
+
+- **AC6 is BLOCKED.** The runtime test that proves write-rejection against the
+  REA installation has not completed, because the PowerShell execution policy
+  for the OMP account denies script execution. Until it passes, do not claim
+  full write-isolation validation.
+- Account isolation is **account-level, not kernel-level**. It is not a sandbox:
+  the OMP process can still reach anything the `omp_runner` account can reach.
+- The OMP agent runs shell commands as part of its work. A prompt-level
+  "read-only" instruction is **not** a security control; OS permissions are.
+- Evidence files may contain machine paths. Review before sharing.
+
+## Hardening recommendations
+
+- Run OMP under a dedicated standard account (as done here).
+- Keep the REA installation read-only for that account.
+- Prefer explicit provider/model selection over implicit defaults.
+- Review `git status` before every commit; never `git add -A` in a shared tree.

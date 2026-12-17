@@ -1,0 +1,11 @@
+HOR is an alpha project. A final license has not been chosen.
+
+Recommended for original HOR code: **Apache License 2.0**, because it is
+permissive, includes an explicit patent grant, and requires attribution and
+change notices, which suits an integration framework that others may extend.
+
+This recommendation is pending the project owner's approval. Until the owner
+chooses, all rights are reserved by the author.
+
+Third-party components (Hermes, Oh My Pi, REA) are not distributed here and
+keep their own licenses.

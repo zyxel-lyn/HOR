@@ -1,0 +1,39 @@
+# --- Secrets and local configuration ---------------------------------------
+.env
+.env.*
+!.env.example
+config/hor.local.env
+*.local.env
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+coverage.xml
+htmlcov/
+
+# --- Agent caches and sessions ---------------------------------------------
+.hermes/
+.omp/
+.agents/
+*.jsonl
+sessions/
+
+# --- Evidence that may contain machine details -----------------------------
+evidence/*.local.json
+evidence/*.private.json
+*.log
+
+# --- Machine-specific files ------------------------------------------------
+*.bak
+*.bak-*
+.DS_Store
+Thumbs.db
+desktop.ini
