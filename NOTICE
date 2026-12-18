@@ -1,0 +1,15 @@
+HOR
+Copyright 2026 The HOR Project
+
+This product includes software developed as part of the HOR project
+and is licensed under the Apache License, Version 2.0.
+
+HOR integrates with the following third-party projects. None of their
+code is included in this repository; they are installed separately and
+remain under their own licenses:
+
+  - Hermes (Nous Research)      https://github.com/NousResearch/hermes
+  - Oh My Pi (OMP)              coding agent CLI
+  - REA (rea-agents)            reverse-engineering MCP server
+
+See the README "Third-party acknowledgments" section for details.

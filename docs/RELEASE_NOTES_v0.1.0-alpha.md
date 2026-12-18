@@ -56,4 +56,6 @@ Install each from its own distribution and follow its license.
 
 ## License
 
-Original HOR code: license pending owner approval (Apache-2.0 recommended).
+Original HOR code: **Apache License 2.0** (see `LICENSE` and `NOTICE`).
+Third-party dependencies (Hermes, Oh My Pi, REA) are not bundled and keep
+their own licenses.

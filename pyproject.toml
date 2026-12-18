@@ -8,10 +8,11 @@ version = "0.1.0a0"
 description = "Multi-Agent Orchestration Framework integrating Hermes, Oh My Pi, and REA"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "HOR Project" }]
 keywords = ["multi-agent", "orchestration", "hermes", "omp", "rea"]
 classifiers = [
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
 ]

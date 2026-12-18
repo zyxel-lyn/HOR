@@ -22,6 +22,10 @@ First functional MVP release.
 - End-to-end HOR chain: PASS.
 - UAT OMP-ONLY (9/9) and UAT INTEGRATED (8/8): PASS.
 
+### Licensing
+- Original HOR code is now licensed under Apache License 2.0 (`LICENSE`,
+  `NOTICE`, `pyproject.toml`). Third-party components keep their own licenses.
+
 ### Known issues
 - AC6: **static PASS** (ACL audit of 14,940 REA objects: Read & Execute
   only) and **runtime PASS** (write attempt by the OMP account denied with

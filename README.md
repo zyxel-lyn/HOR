@@ -215,5 +215,17 @@ this repository.
 
 ## License
 
-HOR original code: see `LICENSE` (recommendation pending owner approval).
-Third-party dependencies keep their own licenses.
+Original HOR code is licensed under the **Apache License, Version 2.0**
+(see `LICENSE`). You may not use this project except in compliance with the
+License.
+
+Third-party components are **not** included in this repository and keep their
+own licenses:
+
+| Component | Role | Included here |
+|---|---|---|
+| Hermes (Nous Research) | orchestrator runtime | no, installed separately |
+| Oh My Pi (OMP) | coding agent CLI | no, installed separately |
+| REA (`rea-agents`) | reverse-engineering MCP server | no, installed separately |
+
+HOR claims no ownership over third-party code. See `NOTICE` for attribution.
