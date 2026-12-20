@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ from typing import Callable, Protocol
 from .selection import TaskView, select_next
 from .states import MissionState, TaskState
 from .store import Claim, MissionStore, RunFacts
+from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
 
 # A verification function receives (task_id, run_id, artifact_path) and returns
@@ -99,7 +101,7 @@ class MissionRunner:
 
     # ---------------------------------------------------------------- run
     def run(self, mission_id: str, max_tasks: int = 5, deadline_s: int = 900,
-            task_timeout_s: int = 300) -> RunnerResult:
+            task_timeout_s: int = 300, heartbeat_s: int = 15) -> RunnerResult:
         res = RunnerResult(mission_id=mission_id, status="UNKNOWN")
         started = time.time()
         m = self.store.get_mission(mission_id)
@@ -110,99 +112,144 @@ class MissionRunner:
             res.reason = f"mission tidak RUNNING: {m['status']}"
             return res
 
-        while res.processed < max_tasks and time.time() - started < deadline_s:
-            m = self.store.get_mission(mission_id)
-            if MissionState(m["status"]) is MissionState.PAUSED:
-                res.status = "PAUSED"
-                return res
-            if MissionState(m["status"]) is MissionState.STOPPED:
-                res.status = "STOPPED"
-                return res
+        runner_pid = os.getpid()
+        # Real identity of the runner process, not a placeholder.
+        runner_created = process_identity(runner_pid)
 
-            rows = self.store.tasks(mission_id)
-            views = [TaskView(task_id=r["task_id"], status=TaskState(r["status"]),
-                              deps=tuple(json.loads(r["deps"] or "[]")),
-                              position=r["manifest_pos"]) for r in rows]
-            sel = select_next(views)
-            if sel.chosen is None:
-                break
-            tid = sel.chosen.task_id
-            if self._verified_at is not None:
-                res.continuation_latencies.append(round(time.time() - self._verified_at, 3))
-                self._verified_at = None
+        try:
+            while res.processed < max_tasks and time.time() - started < deadline_s:
+                m = self.store.get_mission(mission_id)
+                if MissionState(m["status"]) is MissionState.PAUSED:
+                    res.status = "PAUSED"
+                    return res
+                if MissionState(m["status"]) is MissionState.STOPPED:
+                    res.status = "STOPPED"
+                    return res
 
-            # 1. atomic claim
-            try:
-                claim = self.store.claim(tid, adapter=str(getattr(self.adapter.kind, "value", self.adapter.kind)),
-                                         provider_model=self.provider_model,
-                                         owner_pid=__import__("os").getpid(),
-                                         owner_created_epoch_ms=1)
-            except Exception as e:  # noqa: BLE001
-                res.status = "BLOCKED"
-                res.reason = f"claim {tid} gagal: {e}"
-                break
-            self._log(res, tid, "READY", "CLAIMED")
+                # Remaining mission budget, recomputed before every invocation.
+                remaining = deadline_s - (time.time() - started)
+                if remaining <= 0:
+                    res.reason = "deadline mission tercapai"
+                    break
 
-            # 2. durable dispatch marker BEFORE spawn
-            self.store.mark_dispatch_attempted(claim.run_id, claim.fencing_token)
+                rows = self.store.tasks(mission_id)
+                views = [TaskView(task_id=r["task_id"], status=TaskState(r["status"]),
+                                  deps=tuple(json.loads(r["deps"] or "[]")),
+                                  position=r["manifest_pos"]) for r in rows]
+                sel = select_next(views)
+                if sel.chosen is None:
+                    break
+                tid = sel.chosen.task_id
+                if self._verified_at is not None:
+                    res.continuation_latencies.append(round(time.time() - self._verified_at, 3))
+                    self._verified_at = None
 
-            # 3. launch an owned worker
-            row = self.store.get_task(tid)
-            req = WorkerRequest(task_id=tid, instruction=row["instruction"], workspace=self.workspace,
-                                kind=self.adapter.kind, provider_model=self.provider_model,
-                                attempt=claim.attempt, timeout_s=task_timeout_s,
-                                retry_policy=RetryPolicy(row["retry_policy"]))
-            live = self.adapter.spawn(req)
-            self._worker = live
+                # 1. atomic claim
+                try:
+                    claim = self.store.claim(
+                        tid, adapter=str(getattr(self.adapter.kind, "value", self.adapter.kind)),
+                        provider_model=self.provider_model, owner_pid=runner_pid,
+                        owner_created_epoch_ms=runner_created)
+                except Exception as e:  # noqa: BLE001
+                    res.status = "BLOCKED"
+                    res.reason = f"claim {tid} gagal: {e}"
+                    break
+                self._log(res, tid, "READY", "CLAIMED")
 
-            # 4. identity (the only path to RUNNING)
-            try:
-                self.store.record_identity(claim.run_id, claim.fencing_token, live.pid, live.created_ms)
-                self._log(res, tid, "DISPATCHED", "RUNNING")
-            except Exception as e:  # noqa: BLE001
-                live.cancel()
+                # 2. durable dispatch marker BEFORE spawn (no duplicate dispatch)
+                self.store.mark_dispatch_attempted(claim.run_id, claim.fencing_token)
+
+                # 3. launch an owned worker; a spawn failure must be reconciled
+                row = self.store.get_task(tid)
+                req = WorkerRequest(task_id=tid, instruction=row["instruction"],
+                                    workspace=self.workspace, kind=self.adapter.kind,
+                                    provider_model=self.provider_model, attempt=claim.attempt,
+                                    timeout_s=int(min(task_timeout_s, remaining)),
+                                    retry_policy=RetryPolicy(row["retry_policy"]))
+                try:
+                    live = self.adapter.spawn(req)
+                except Exception as e:  # noqa: BLE001
+                    # Conservative: the attempt is recorded as failed with an unknown
+                    # outcome, evidence is kept, and the task cannot look READY.
+                    self.store.mark_run_facts(
+                        claim.run_id, claim.fencing_token,
+                        RunFacts(exit_code=None, agent_end=False, final_stop_reason=None,
+                                 error=f"spawn gagal: {e}"))
+                    res.runs.append({"task_id": tid, "run_id": claim.run_id, "worker_pid": None,
+                                     "worker_created_epoch_ms": None, "exit_code": None,
+                                     "outcome": "SPAWN_FAILED"})
+                    self._log(res, tid, "DISPATCHED", "BLOCKED")
+                    res.status = "BLOCKED"
+                    res.reason = f"spawn {tid} gagal: {e}"
+                    break
+                self._worker = live
+
+                # 4. identity (the only path to RUNNING)
+                try:
+                    self.store.record_identity(claim.run_id, claim.fencing_token,
+                                               live.pid, live.created_ms)
+                    self._log(res, tid, "DISPATCHED", "RUNNING")
+                except Exception as e:  # noqa: BLE001
+                    live.cancel()
+                    self._worker = None
+                    res.status = "BLOCKED"
+                    res.reason = f"identity {tid} gagal: {e}"
+                    break
+
+                # 5. bounded wait with heartbeat, then real execution facts
+                exit_code, timed_out = self._wait_with_heartbeat(
+                    live, claim, timeout_s=int(min(task_timeout_s, remaining)),
+                    heartbeat_s=heartbeat_s)
                 self._worker = None
-                res.status = "BLOCKED"
-                res.reason = f"identity {tid} gagal: {e}"
-                break
+                result = self.adapter.parse(live, exit_code=exit_code, timed_out=timed_out, req=req)
+                self.store.mark_run_facts(
+                    claim.run_id, claim.fencing_token,
+                    RunFacts(exit_code=result.exit_code, agent_end=result.agent_end,
+                             final_stop_reason=result.final_stop_reason, answer=result.answer,
+                             timed_out=timed_out))
+                res.runs.append({"task_id": tid, "run_id": claim.run_id, "worker_pid": live.pid,
+                                 "worker_created_epoch_ms": live.created_ms,
+                                 "exit_code": exit_code, "timed_out": timed_out,
+                                 "outcome": result.outcome.value})
 
-            # 5. bounded wait, then real facts
-            exit_code, timed_out = live.wait(task_timeout_s)
-            self._worker = None
-            result = self.adapter.parse(live, exit_code=exit_code, timed_out=timed_out, req=req)
-            self.store.mark_run_facts(claim.run_id, claim.fencing_token,
-                                      RunFacts(exit_code=result.exit_code, agent_end=result.agent_end,
-                                               final_stop_reason=result.final_stop_reason,
-                                               answer=result.answer))
-            res.runs.append({"task_id": tid, "run_id": claim.run_id, "worker_pid": live.pid,
-                             "worker_created_epoch_ms": live.created_ms, "exit_code": exit_code,
-                             "outcome": result.outcome.value})
-
-            # 6. verification gate (independent)
-            if result.outcome is Outcome.SUCCESS:
-                artifact = self._artifact_for(tid)
-                if artifact and Path(artifact).is_file():
-                    machine_ok, semantic_ok, reason = self.verifier(tid, claim.run_id, artifact)
-                    sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
-                    self.store.verify_and_attach(tid, claim.run_id, claim.fencing_token,
-                                                {"machine_ok": bool(machine_ok),
-                                                 "semantic_ok": bool(semantic_ok),
-                                                 "artifact_path": artifact,
-                                                 "artifact_sha256": sha,
-                                                 "verifier": "hor-fixture-verifier"})
-                    self._log(res, tid, "VERIFYING", "VERIFIED" if (machine_ok and semantic_ok) else "FAILED")
+                # 6. verification gate (independent; never worker self-attestation)
+                if result.outcome is Outcome.SUCCESS:
+                    artifact = self._artifact_for(tid)
+                    if artifact and Path(artifact).is_file():
+                        machine_ok, semantic_ok, reason = self.verifier(tid, claim.run_id, artifact)
+                        sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
+                        self.store.verify_and_attach(
+                            tid, claim.run_id, claim.fencing_token,
+                            {"machine_ok": bool(machine_ok), "semantic_ok": bool(semantic_ok),
+                             "artifact_path": artifact, "artifact_sha256": sha,
+                             "verifier": "hor-fixture-verifier"})
+                        self._log(res, tid, "VERIFYING",
+                                  "VERIFIED" if (machine_ok and semantic_ok) else "FAILED")
+                    else:
+                        self.store.task_to(tid, TaskState.PARTIAL, "runner", "tidak ada artefak")
+                        self._log(res, tid, "VERIFYING", "PARTIAL")
+                elif result.outcome is Outcome.FAILED_RETRYABLE:
+                    self._log(res, tid, "RUNNING", "READY")
                 else:
-                    self.store.task_to(tid, TaskState.PARTIAL, "runner", "tidak ada artefak")
-                    self._log(res, tid, "VERIFYING", "PARTIAL")
-            elif result.outcome is Outcome.FAILED_RETRYABLE:
-                self._log(res, tid, "RUNNING", "READY")
-            else:
-                self._log(res, tid, "RUNNING", "BLOCKED")
-            res.processed += 1
+                    self._log(res, tid, "RUNNING", "BLOCKED")
+                res.processed += 1
 
-            # 7. continuation latency: verified completion -> next dispatch
-            if self.store.get_task(tid)["status"] == TaskState.VERIFIED.value:
-                self._verified_at = time.time()
+                # A non-success outcome ends this invocation: a task that went
+                # back to READY would otherwise be re-claimed forever.
+                if result.outcome is not Outcome.SUCCESS:
+                    res.reason = res.reason or f"worker {tid} berakhir: {result.outcome.value}"
+                    break
+
+                # 7. continuation latency: verified completion -> next dispatch
+                if self.store.get_task(tid)["status"] == TaskState.VERIFIED.value:
+                    self._verified_at = time.time()
+        finally:
+            # Exception or owner cancellation: never leave an owned process.
+            try:
+                self.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            self._worker = None
 
         # reconcile + one durable report
         verdict, pending = self.store.reconcile(mission_id)
@@ -214,6 +261,36 @@ class MissionRunner:
         if res.status == "INCOMPLETE":
             res.status = "BOUNDED"
         return res
+
+    def _wait_with_heartbeat(self, live: "WorkerLike", claim: "Claim", timeout_s: int,
+                            heartbeat_s: int) -> tuple[int | None, bool]:
+        """Wait for the worker, renewing the lease while it is genuinely alive.
+
+        A heartbeat failure never kills a running worker; it is recorded and
+        the wait continues so the real exit code is still captured.
+        """
+        end = time.time() + timeout_s
+        beat_errors: list[str] = []
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                break
+            poll = getattr(live, "poll", None)
+            if poll is not None:
+                code, finished = poll(min(heartbeat_s, left))
+                if finished:
+                    return code, False
+            else:
+                code, finished = live.wait(heartbeat_s)   # fake adapters
+                if finished:
+                    return code, False
+            try:
+                self.store.heartbeat(claim.run_id, claim.fencing_token)
+            except Exception as e:  # noqa: BLE001
+                beat_errors.append(str(e)[:120])
+        # Deadline for THIS worker reached: only now is the worker cancelled.
+        code, timed_out = live.wait(0)
+        return code, True if code is None else timed_out
 
     # ------------------------------------------------------------ helpers
     _artifacts: dict[str, str] = {}

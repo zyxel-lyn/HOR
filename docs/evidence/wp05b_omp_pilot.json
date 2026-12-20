@@ -1,0 +1,99 @@
+{
+  "wp": "WP-05B",
+  "mission_id": "61366fdf-6e17-4b54-90ee-6c39747370da",
+  "status": "COMPLETED",
+  "processed": 3,
+  "runs": [
+    {
+      "task_id": "A",
+      "run_id": "1bf2b751-5a79-49ab-a140-da6f47445e06",
+      "worker_pid": 27276,
+      "worker_created_epoch_ms": 1797805475722,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "B",
+      "run_id": "badbb527-e18a-4502-8a78-270824cb3787",
+      "worker_pid": 7660,
+      "worker_created_epoch_ms": 1797805495316,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "C",
+      "run_id": "eec852a7-9b7f-4d91-8318-0ad0617b2d56",
+      "worker_pid": 2332,
+      "worker_created_epoch_ms": 1797805509901,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    }
+  ],
+  "transitions": [
+    {
+      "task": "A",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 0.02
+    },
+    {
+      "task": "A",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 0.043
+    },
+    {
+      "task": "A",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 19.628
+    },
+    {
+      "task": "B",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 19.629
+    },
+    {
+      "task": "B",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 19.638
+    },
+    {
+      "task": "B",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 34.213
+    },
+    {
+      "task": "C",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 34.214
+    },
+    {
+      "task": "C",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 34.226
+    },
+    {
+      "task": "C",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 43.907
+    }
+  ],
+  "continuation_latencies_s": [
+    0.0,
+    0.0
+  ],
+  "artifacts_sha256": {
+    "A.txt": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+    "B.txt": "f9bf288d39776b5ce592dae2da3541f549f68bbe4ea360c34706773ce3303d88",
+    "C.txt": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718"
+  },
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "note": "Re-run after the WP-05B corrections to prove immediate continuation is preserved. Verifier is a narrow deterministic fixture."
+}

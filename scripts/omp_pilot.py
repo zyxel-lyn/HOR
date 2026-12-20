@@ -50,7 +50,8 @@ def main() -> int:
     ws.mkdir(parents=True, exist_ok=True)
     db = ws / "pilot.db"
     if db.exists():
-        db.unlink()
+        # WP-05B: never silently delete an existing mission database.
+        raise SystemExit(f"database mission sudah ada: {db} (pilih workspace baru atau hapus manual)")
 
     store = MissionStore(db)
     mid = store.create_mission("omp-pilot", str(ws))

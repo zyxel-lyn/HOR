@@ -333,8 +333,10 @@ class GDispatchMarker(Base):
         marker = self.store._con.execute(
             "SELECT dispatch_attempted_at FROM runs WHERE run_id=?", (c.run_id,)).fetchone()[0]
         self.assertIsNotNone(marker)
-        # Idempotent while the token is current.
-        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        # WP-05B: a committed marker is never re-issued, not even with the current
+        # token, because a worker may already exist for this run.
+        with self.assertRaises(StoreError):
+            self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.assertEqual(self.store._con.execute(
             "SELECT dispatch_attempted_at FROM runs WHERE run_id=?", (c.run_id,)).fetchone()[0],
             marker)

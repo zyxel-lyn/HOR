@@ -119,6 +119,16 @@ class LiveWorker:
     def pid(self) -> int:
         return self.proc.pid
 
+    def poll(self, seconds: float) -> tuple[int | None, bool]:
+        """Wait up to ``seconds`` WITHOUT cancelling. Returns (code, finished)."""
+        if seconds <= 0:
+            code = self.proc.poll()
+            return code, code is not None
+        try:
+            return self.proc.wait(timeout=seconds), True
+        except subprocess.TimeoutExpired:
+            return None, False
+
     def wait(self, timeout_s: int) -> tuple[int | None, bool]:
         """Return (exit_code, timed_out). The worker is always reaped."""
         try:

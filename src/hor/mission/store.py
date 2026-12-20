@@ -10,6 +10,8 @@ so two connections or two processes cannot claim the same task.
 """
 from __future__ import annotations
 
+import os
+
 import hashlib
 import json
 import sqlite3
@@ -376,7 +378,9 @@ class MissionStore:
                     (t["resource_key"], task_id, run_id, token, utcnow(), _plus(lease_seconds)))
             if TaskState(t["status"]) is TaskState.PENDING:
                 self._set_task(task_id, TaskState.READY, "runner", "deps terpenuhi")
-            self._set_task(task_id, TaskState.CLAIMED, "runner", f"claim attempt {attempt}")
+            self._set_task(task_id, TaskState.CLAIMED, "runner",
+                           f"claim attempt {attempt} runner={os.getpid()} "
+                           f"created={owner_created_epoch_ms or 0}")
             self._con.execute("UPDATE tasks SET attempts=? WHERE task_id=?", (attempt, task_id))
             self._con.execute(
                 "UPDATE missions SET tasks_done=tasks_done+1, updated_at=? WHERE mission_id=?",
@@ -463,6 +467,10 @@ class MissionStore:
             if r["dispatch_attempted_at"] is None:
                 self._con.execute("UPDATE runs SET dispatch_attempted_at=? WHERE run_id=?",
                                   (utcnow(), run_id))
+            else:
+                # Never re-issue: a committed marker means a worker may already
+                # exist for this run. Launching again would duplicate execution.
+                raise StoreError(f"run {run_id}: dispatch marker sudah tercatat")
 
     def heartbeat(self, run_id: str, token: int, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
         with self.immediate():
