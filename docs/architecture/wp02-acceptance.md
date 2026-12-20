@@ -35,3 +35,25 @@ proofs, not runtime behaviour. WP-03's runtime criteria are listed separately.
 | R6 | Pause/resume/stop observed at task boundaries |
 | R7 | Deadline kill leaves the task BLOCKED, not READY |
 | R8 | SQLite survives a simulated crash at each of the 14 recovery windows |
+
+## WP-03 (store) criteria
+
+| # | Criterion | Proof |
+|---|---|---|
+| S1 | Mission creation and loading | `test_mission_and_tasks_persist` |
+| S2 | Persistent requirement manifest | `test_dependency_graph_persists_after_reopen` |
+| S3 | Task storage with dependency graph | `test_unknown_dependency_rejected` |
+| S4 | Atomic task claim | `test_two_connections_claim_same_task`, `test_two_threads_claim_same_task`, `test_two_processes_claim_same_task` |
+| S5 | Run identity and attempt tracking | `test_record_identity_sets_running` |
+| S6 | Monotonic fencing token | `test_fencing_monotonic`, `test_stale_token_rejected_after_new_claim` |
+| S7 | Lease ownership and heartbeat | `StoreBase` claims + `heartbeat` guard tests |
+| S8 | Guarded state transition | `test_running_without_identity_rejected` |
+| S9 | Evidence record binding | `test_success_with_artifact_is_verified_with_evidence` |
+| S10 | Durable event log | `test_event_log_is_durable` |
+| S11 | Delivery receipt lifecycle | `test_receipt_lifecycle`, `test_invalid_receipt_status_rejected` |
+| S12 | Resource lock records | `test_resource_lock_conflict` |
+| S13 | Persistence after restart | `test_restart_reopen` |
+| S14 | Transaction rollback | `test_rollback_on_error`, `test_failed_claim_leaves_no_partial_lease` |
+| S15 | Mission reconciliation vs manifest | `test_reconciliation_fails_with_pending_tasks`, `test_reconciliation_completes_when_all_verified` |
+
+Schema version: **3** (migration path covered by `schema.migrate`).

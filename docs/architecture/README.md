@@ -16,6 +16,8 @@ lists every artifact and the proof behind each claim.
 | Recovery matrix (crash windows) | [recovery-matrix.md](recovery-matrix.md) |
 | Runner pseudocode | [runner-pseudocode.md](runner-pseudocode.md) |
 | Acceptance criteria | [wp02-acceptance.md](wp02-acceptance.md) |
+| WP-02R correction matrix | [wp02r-correction-matrix.md](wp02r-correction-matrix.md) |
+| WP-03 store implementation | `src/hor/mission/{schema,store}.py`, `tests/mission/test_store.py` |
 | WP-03 implementation plan | [wp03-plan.md](wp03-plan.md) |
 
 ## Design summary
