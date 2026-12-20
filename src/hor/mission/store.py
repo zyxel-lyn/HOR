@@ -10,6 +10,7 @@ so two connections or two processes cannot claim the same task.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -20,15 +21,38 @@ from pathlib import Path
 from typing import Iterator
 
 from .states import (
-    GuardError, MissionState, TaskState, WorkerIdentity, guard_not_applicable,
+    OWNER_ACTORS, GuardError, MissionState, TaskState, WorkerIdentity, guard_not_applicable,
     guard_task_running, guard_verified, guard_worker_mutation, mission,
     mission_may_complete,
 )
-from .worker import Outcome, RetryPolicy, may_retry
+from .worker import Outcome, RetryPolicy, classify, may_retry
 
 SCHEMA_VERSION = 3
 DEFAULT_LEASE_SECONDS = 30 * 60
 DEFAULT_BUSY_TIMEOUT_MS = 5000
+
+# Run lifecycle statuses in which a run still owns its lease.
+ACTIVE_RUN_STATUSES = ("DISPATCHED", "RUNNING")
+
+# Delivery receipt lifecycle: pending -> delivered | failed | unknown.
+# delivered is terminal; failed/unknown may be retried back to pending.
+RECEIPT_STATUSES = ("pending", "delivered", "failed", "unknown")
+RECEIPT_ALLOWED = {
+    "pending": {"delivered", "failed", "unknown"},
+    "delivered": set(),
+    "failed": {"pending", "delivered"},
+    "unknown": {"pending", "delivered"},
+}
+
+_RECONCILABLE = {MissionState.RECONCILING, MissionState.COMPLETED,
+                 MissionState.COMPLETED_WITH_LIMITATIONS, MissionState.FAILED}
+_MISSION_TERMINAL = {MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS,
+                     MissionState.FAILED, MissionState.STOPPED}
+
+# task_to() may only use these transitions; the rest need a guarded method
+# (claim, record_identity, finish_run, verify_and_attach).
+_GUARDED_TASK_TARGETS = {TaskState.CLAIMED, TaskState.DISPATCHED, TaskState.RUNNING,
+                         TaskState.VERIFYING, TaskState.VERIFIED}
 
 
 def utcnow() -> str:
@@ -37,6 +61,12 @@ def utcnow() -> str:
 
 def _plus(seconds: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _parse_ts(value: str) -> datetime:
+    """Parse a stored ISO timestamp; naive values are taken as UTC."""
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 class StoreError(RuntimeError):
@@ -144,10 +174,31 @@ class MissionStore:
         return row
 
     def mission_to(self, mission_id: str, new: MissionState, actor: str, reason: str = "") -> None:
+        """Guarded mission transition.
+
+        A terminal mission never changes again. COMPLETED /
+        COMPLETED_WITH_LIMITATIONS / FAILED require RECONCILING and satisfied
+        requirements, so a bounded run cannot fail a resumable mission.
+        """
         with self.immediate():
             row = self.get_mission(mission_id)
             cur = MissionState(row["status"])
+            if cur in _MISSION_TERMINAL:
+                raise StoreError(f"mission sudah terminal: {cur.value}")
             mission(cur, new)  # legal table
+            if new in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS,
+                       MissionState.FAILED):
+                if cur is not MissionState.RECONCILING:
+                    raise StoreError(
+                        f"mission {new.value} hanya dari RECONCILING, bukan {cur.value}")
+                required = {r["task_id"]: TaskState(r["status"])
+                            for r in self.tasks(mission_id)}
+                ok, pending = mission_may_complete(required)
+                if new is MissionState.FAILED:
+                    if ok:
+                        raise StoreError("mission tidak boleh FAILED: semua requirement terpenuhi")
+                elif not ok:
+                    raise StoreError(f"mission tidak boleh {new.value}: requirement terbuka {pending}")
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (new.value, utcnow(), mission_id))
             self._event("transition", actor, mission_id=mission_id, frm=cur, to=new, detail=reason)
@@ -200,12 +251,46 @@ class MissionStore:
                     frm=cur, to=new, detail=reason)
 
     def task_to(self, task_id: str, new: TaskState, actor: str, reason: str = "") -> None:
+        """Guarded generic transition for non-dispatch states.
+
+        A task can never enter RUNNING (or any dispatch/verification state)
+        here: that needs a real active run with recorded worker identity, so it
+        goes through claim/record_identity/finish_run/verify_and_attach.
+
+        BLOCKED -> READY re-arms a task only with an explicit owner resolution:
+        ``actor`` must be an owner and ``reason`` must say why.
+        """
         with self.immediate():
+            row = self.get_task(task_id)
+            cur = TaskState(row["status"])
+            if new in _GUARDED_TASK_TARGETS:
+                raise StoreError(
+                    f"transisi {cur.value} -> {new.value} hanya lewat API terjaga "
+                    "(claim/record_identity/finish_run/verify_and_attach)")
+            if cur is TaskState.BLOCKED and new is TaskState.READY:
+                if actor not in OWNER_ACTORS:
+                    raise StoreError(f"resolusi BLOCKED butuh owner, bukan {actor!r}")
+                if not reason or not reason.strip():
+                    raise StoreError("resolusi BLOCKED butuh alasan eksplisit")
+            if new is TaskState.READY:
+                self._assert_dependencies_verified(task_id)
             self._set_task(task_id, new, actor, reason)
 
+    def _assert_dependencies_verified(self, task_id: str) -> None:
+        deps = json.loads(self.get_task(task_id)["deps"] or "[]")
+        for d in deps:
+            row = self._con.execute("SELECT status FROM tasks WHERE task_id=?", (d,)).fetchone()
+            if row is None or TaskState(row["status"]) is not TaskState.VERIFIED:
+                raise StoreError(
+                    f"dependency {d} belum VERIFIED ({row['status'] if row else 'hilang'})")
+
     # --------------------------------------------------------------- claims
-    def next_fencing_token(self, task_id: str) -> int:
-        """Monotonic token from the counter (never a free number)."""
+    def _next_fencing_token(self, task_id: str) -> int:
+        """Monotonic token from the counter (never a free number).
+
+        Private on purpose: only claim() may advance the counter, so callers
+        cannot fence arbitrary runs.
+        """
         row = self._con.execute("SELECT last_token FROM fencing_counters WHERE task_id=?",
                                 (task_id,)).fetchone()
         if row is None:
@@ -229,6 +314,11 @@ class MissionStore:
             m = self.get_mission(t["mission_id"])
             if MissionState(m["status"]) is not MissionState.RUNNING:
                 raise StoreError(f"mission tidak RUNNING: {m['status']}")
+            if m["deadline_at"] and _parse_ts(m["deadline_at"]) <= datetime.now(timezone.utc):
+                raise StoreError(f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
+            if t["attempts"] >= t["max_attempts"]:
+                raise StoreError(
+                    f"task {task_id}: percobaan habis ({t['attempts']}/{t['max_attempts']})")
             live = self._con.execute(
                 "SELECT task_id, expires_at FROM leases WHERE task_id=?", (task_id,)).fetchone()
             if live:
@@ -246,7 +336,7 @@ class MissionStore:
                     raise StoreError(f"resource {t['resource_key']} dikunci oleh {held['task_id']}")
 
             attempt = t["attempts"] + 1
-            token = self.next_fencing_token(task_id)
+            token = self._next_fencing_token(task_id)
             run_id = str(uuid.uuid4())
             self._con.execute(
                 "INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,provider_model,"
@@ -270,118 +360,237 @@ class MissionStore:
                          attempt=attempt, mission_id=t["mission_id"])
 
     # ------------------------------------------------------------ identity
+    def _assert_active_token(self, task_id: str, run_id: str, token: int) -> sqlite3.Row:
+        """Fencing + ownership check for every mutation of an in-flight run.
+
+        Requires, in one transaction: an active lease for this task, the lease
+        bound to THIS run, the run bound to this task and to the lease's
+        mission, the run still active, and the presented token equal to both
+        the run's and the counter's CURRENT value.
+        """
+        lease = self._con.execute("SELECT * FROM leases WHERE task_id=?", (task_id,)).fetchone()
+        if lease is None:
+            raise StoreError(f"tidak ada lease aktif untuk task {task_id}")
+        if lease["run_id"] != run_id:
+            raise StoreError(f"lease task {task_id} milik run {lease['run_id']}, bukan {run_id}")
+        r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if r is None:
+            raise StoreError(f"run tidak ada: {run_id}")
+        if r["task_id"] != task_id:
+            raise StoreError(f"run {run_id} milik task {r['task_id']}, bukan {task_id}")
+        t = self.get_task(task_id)
+        if r["mission_id"] != t["mission_id"] or lease["fencing_token"] != r["fencing_token"]:
+            raise StoreError(f"lease/run/task tidak konsisten untuk run {run_id}")
+        counter = self._con.execute("SELECT last_token FROM fencing_counters WHERE task_id=?",
+                                    (task_id,)).fetchone()
+        current = counter["last_token"] if counter else None
+        if r["fencing_token"] != current:
+            raise StoreError(f"run {run_id} bukan run aktif (token {r['fencing_token']} != {current})")
+        try:
+            guard_worker_mutation(lease["fencing_token"], token)
+            guard_worker_mutation(current, token)
+        except GuardError as e:
+            raise StoreError(str(e)) from e
+        if r["status"] not in ACTIVE_RUN_STATUSES:
+            raise StoreError(f"run {run_id} tidak aktif: status {r['status']}")
+        return r
+
     def record_identity(self, run_id: str, token: int, pid: int,
                         created_epoch_ms: int) -> None:
-        """Persist the REAL worker identity. Fencing must be current (HOR-004)."""
+        """Persist the REAL worker identity. Fencing must be current (HOR-004).
+
+        This is the only path that may move a task to RUNNING.
+        """
         with self.immediate():
-            r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if r is None:
                 raise StoreError(f"run tidak ada: {run_id}")
-            self._assert_active_token(r["task_id"], token)
+            task_id = r["task_id"]
+            run = self._assert_active_token(task_id, run_id, token)
+            if run["worker_pid"] is not None:
+                raise StoreError(f"identitas run {run_id} sudah tercatat")
+            identity = WorkerIdentity(pid, created_epoch_ms, run_id, token)
+            guard_task_running(identity)
             self._con.execute(
                 "UPDATE runs SET worker_pid=?, worker_created_epoch_ms=?, worker_started_at=?, "
                 "status='RUNNING' WHERE run_id=?",
                 (pid, created_epoch_ms, utcnow(), run_id))
-            guard_task_running(WorkerIdentity(pid, created_epoch_ms, run_id))
-            self._set_task(r["task_id"], TaskState.DISPATCHED, "runner", "proses dibuat")
-            self._set_task(r["task_id"], TaskState.RUNNING, "runner",
+            self._set_task(task_id, TaskState.DISPATCHED, "runner", "proses dibuat")
+            self._set_task(task_id, TaskState.RUNNING, "runner",
                            f"identitas worker pid={pid}")
 
-    def _assert_active_token(self, task_id: str, token: int) -> None:
-        row = self._con.execute("SELECT fencing_token FROM leases WHERE task_id=?",
-                                (task_id,)).fetchone()
-        active = row["fencing_token"] if row else None
-        guard_worker_mutation(active, token)
+    def mark_dispatch_attempted(self, run_id: str, token: int) -> None:
+        """Durable marker written BEFORE spawning a worker (HOR-008).
+
+        Fenced like every worker mutation. Once set, a missing PID means the
+        outcome is UNKNOWN, never "the worker never launched".
+        """
+        with self.immediate():
+            r = self._con.execute("SELECT task_id, dispatch_attempted_at FROM runs WHERE run_id=?",
+                                  (run_id,)).fetchone()
+            if r is None:
+                raise StoreError(f"run tidak ada: {run_id}")
+            self._assert_active_token(r["task_id"], run_id, token)
+            if r["dispatch_attempted_at"] is None:
+                self._con.execute("UPDATE runs SET dispatch_attempted_at=? WHERE run_id=?",
+                                  (utcnow(), run_id))
 
     def heartbeat(self, run_id: str, token: int, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
         with self.immediate():
             r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if r is None:
                 raise StoreError(f"run tidak ada: {run_id}")
-            self._assert_active_token(r["task_id"], token)
+            self._assert_active_token(r["task_id"], run_id, token)
             self._con.execute("UPDATE leases SET heartbeat_at=?, expires_at=? WHERE task_id=?",
                               (utcnow(), _plus(lease_seconds), r["task_id"]))
 
     # ---------------------------------------------------------- completion
     def finish_run(self, run_id: str, token: int, facts: RunFacts,
                    artifact_path: str | None = None,
-                   artifact_sha256: str | None = None,
-                   verifier: str = "runner") -> str:
-        """Record the worker result and move the task. Returns the task status."""
+                   artifact_sha256: str | None = None) -> str:
+        """Record the worker result. Returns the task status.
+
+        The outcome is RECOMPUTED from raw facts (HOR-002/HOR-003); a
+        caller-supplied ``facts.outcome`` that contradicts them is ignored.
+        This method never sets VERIFIED: on success the task stops at
+        VERIFYING and only :meth:`verify_and_attach` may verify it.
+        """
         with self.immediate():
-            r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if r is None:
                 raise StoreError(f"run tidak ada: {run_id}")
             task_id = r["task_id"]
-            self._assert_active_token(task_id, token)
+            run = self._assert_active_token(task_id, run_id, token)
+            t = self.get_task(task_id)
+            outcome = classify(facts.exit_code, facts.agent_end, facts.final_stop_reason,
+                               answer=facts.answer, timed_out=facts.timed_out,
+                               cancelled=facts.cancelled,
+                               retry_policy=RetryPolicy(t["retry_policy"]))
             self._con.execute(
                 "UPDATE runs SET status='EXITED', exit_code=?, agent_end=?, final_stop_reason=?, "
                 "result_ok=?, outcome=?, error=?, finished_at=? WHERE run_id=?",
                 (facts.exit_code, int(bool(facts.agent_end)), facts.final_stop_reason,
-                 int(facts.outcome is Outcome.SUCCESS), facts.outcome.value,
+                 int(outcome is Outcome.SUCCESS), outcome.value,
                  facts.error, utcnow(), run_id))
-            t = self.get_task(task_id)
-            cur = TaskState(t["status"])
-            # Reach VERIFYING through the legal path only.
-            if cur is TaskState.CLAIMED:
-                self._set_task(task_id, TaskState.DISPATCHED, "runner",
-                               "dispatch diakui tanpa identitas (hasil tidak dapat diverifikasi)")
-                cur = TaskState.DISPATCHED
-            if cur is TaskState.DISPATCHED:
-                self._set_task(task_id, TaskState.RUNNING, "runner", "worker selesai, identitas tidak tercatat")
-                cur = TaskState.RUNNING
-            self._set_task(task_id, TaskState.VERIFYING, "runner", f"outcome={facts.outcome.value}")
-
-            status: str
-            if facts.outcome is Outcome.SUCCESS:
-                if artifact_path and artifact_sha256:
-                    vid = str(uuid.uuid4())
-                    self._con.execute(
-                        "INSERT INTO verifications VALUES (?,?,?,?,?,?,?,?)",
-                        (vid, task_id, run_id, artifact_sha256, 1, 1, verifier, utcnow()))
-                    guard_verified(vid, artifact_sha256)
-                    self._con.execute(
-                        "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,"
-                        "sha256,source,fencing_token,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        (str(uuid.uuid4()), task_id, run_id, t["mission_id"], "artifact",
-                         artifact_path, artifact_sha256, r["adapter"], token, utcnow()))
-                    self._set_task(task_id, TaskState.VERIFIED, "verifier",
-                                   "artefak terverifikasi", verification_id=vid,
-                                   artifact_path=artifact_path, artifact_sha256=artifact_sha256,
-                                   finished_at=utcnow())
-                    status = TaskState.VERIFIED.value
-                else:
-                    self._set_task(task_id, TaskState.PARTIAL, "verifier",
-                                   "tidak ada artefak terverifikasi", finished_at=utcnow())
-                    status = TaskState.PARTIAL.value
-            elif may_retry(facts.outcome, RetryPolicy(t["retry_policy"])) and \
-                    t["attempts"] < t["max_attempts"]:
-                self._set_task(task_id, TaskState.FAILED, "runner", "gagal (retry diizinkan)")
-                self._set_task(task_id, TaskState.READY, "runner", "retry berikutnya")
-                status = TaskState.READY.value
-            else:
-                self._set_task(task_id, TaskState.BLOCKED, "runner",
-                               "outcome tidak diketahui atau retry habis: tidak diulang",
-                               finished_at=utcnow())
-                status = TaskState.BLOCKED.value
-
             self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
             self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
-            return status
+
+            cur = TaskState(t["status"])
+            if cur is TaskState.CLAIMED:
+                # The worker may have run without recorded identity: unknown.
+                self._set_task(task_id, TaskState.BLOCKED, "runner",
+                               "identitas worker tidak tercatat: hasil tidak dapat diverifikasi",
+                               finished_at=utcnow())
+                return TaskState.BLOCKED.value
+            if cur is TaskState.DISPATCHED:
+                self._set_task(task_id, TaskState.BLOCKED, "runner",
+                               "worker selesai tanpa identitas tercatat: outcome tidak diketahui",
+                               finished_at=utcnow())
+                return TaskState.BLOCKED.value
+            if cur is not TaskState.RUNNING:
+                raise StoreError(f"task {task_id} tidak sedang berjalan: status {cur.value}")
+
+            if outcome is Outcome.SUCCESS:
+                self._set_task(task_id, TaskState.VERIFYING, "runner",
+                               "worker sukses: menunggu verifikasi")
+                return TaskState.VERIFYING.value
+            if may_retry(outcome, RetryPolicy(t["retry_policy"])) and \
+                    t["attempts"] < t["max_attempts"]:
+                self._set_task(task_id, TaskState.FAILED, "runner",
+                               f"gagal (retry diizinkan): outcome={outcome.value}")
+                self._set_task(task_id, TaskState.READY, "runner", "retry berikutnya")
+                return TaskState.READY.value
+            self._set_task(task_id, TaskState.BLOCKED, "runner",
+                           f"outcome {outcome.value}: tidak diulang otomatis",
+                           finished_at=utcnow())
+            return TaskState.BLOCKED.value
+
+    def verify_and_attach(self, task_id: str, run_id: str, token: int,
+                          verification: dict) -> str:
+        """Guarded verification: the ONLY method that may set VERIFIED.
+
+        ``verification`` must carry ``machine_ok``, ``semantic_ok``,
+        ``artifact_path``, ``artifact_sha256`` and ``verifier``. The artifact
+        must exist on disk and its actual sha256 must equal the recorded value;
+        nothing is assumed from non-empty strings.
+        """
+        machine_ok = verification.get("machine_ok")
+        semantic_ok = verification.get("semantic_ok")
+        artifact_path = verification.get("artifact_path")
+        artifact_sha256 = verification.get("artifact_sha256")
+        verifier = verification.get("verifier")
+        if not verifier:
+            raise StoreError("verifikasi butuh nama verifier independen")
+        with self.immediate():
+            r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if r is None:
+                raise StoreError(f"run tidak ada: {run_id}")
+            if r["task_id"] != task_id:
+                raise StoreError(f"run {run_id} bukan milik task {task_id}")
+            # The lease is already released by finish_run, so verify against the
+            # run identity itself (token must be the run's and the counter's).
+            run = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            counter = self._con.execute(
+                "SELECT last_token FROM fencing_counters WHERE task_id=?", (task_id,)).fetchone()
+            current = counter["last_token"] if counter else None
+            try:
+                guard_worker_mutation(run["fencing_token"], token)
+                guard_worker_mutation(current, token)
+            except GuardError as e:
+                raise StoreError(str(e)) from e
+            if run["fencing_token"] != current:
+                raise StoreError(f"run {run_id} bukan run aktif")
+            if run["status"] not in ("EXITED",) + ACTIVE_RUN_STATUSES:
+                raise StoreError(f"run {run_id} belum selesai: status {run['status']}")
+            t = self.get_task(task_id)
+            if TaskState(t["status"]) is not TaskState.VERIFYING:
+                raise StoreError(f"task {task_id} bukan VERIFYING: {t['status']}")
+            if not artifact_path or not artifact_sha256:
+                raise StoreError("verifikasi butuh artefak dengan hash")
+            p = Path(artifact_path)
+            if not p.is_file():
+                raise StoreError(f"artefak tidak ada di disk: {artifact_path}")
+            actual = hashlib.sha256(p.read_bytes()).hexdigest()
+            if actual != artifact_sha256:
+                raise StoreError(f"sha256 artefak tidak cocok: {actual} != {artifact_sha256}")
+            if not machine_ok or not semantic_ok:
+                # A failed independent check is recorded, but never VERIFIED.
+                vid = str(uuid.uuid4())
+                self._con.execute(
+                    "INSERT INTO verifications VALUES (?,?,?,?,?,?,?,?)",
+                    (vid, task_id, run_id, artifact_sha256, int(bool(machine_ok)),
+                     int(bool(semantic_ok)), verifier, utcnow()))
+                self._set_task(task_id, TaskState.FAILED, "verifier",
+                               "verifikasi mesin/semantik gagal", finished_at=utcnow())
+                return TaskState.FAILED.value
+            vid = str(uuid.uuid4())
+            self._con.execute(
+                "INSERT INTO verifications VALUES (?,?,?,?,?,?,?,?)",
+                (vid, task_id, run_id, artifact_sha256, 1, 1, verifier, utcnow()))
+            guard_verified(vid, artifact_sha256)
+            self._con.execute(
+                "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,"
+                "sha256,source,fencing_token,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()), task_id, run_id, t["mission_id"], "artifact",
+                 artifact_path, artifact_sha256, verifier, run["fencing_token"], utcnow()))
+            self._set_task(task_id, TaskState.VERIFIED, "verifier", "artefak terverifikasi",
+                           verification_id=vid, artifact_path=artifact_path,
+                           artifact_sha256=artifact_sha256, finished_at=utcnow())
+            return TaskState.VERIFIED.value
 
     # ------------------------------------------------------------ evidence
     def add_evidence(self, run_id: str, token: int, kind: str, path: str,
                      sha256: str, source: str) -> str:
         with self.immediate():
-            r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if r is None:
                 raise StoreError(f"run tidak ada: {run_id}")
-            self._assert_active_token(r["task_id"], token)
+            run = self._assert_active_token(r["task_id"], run_id, token)
             eid = str(uuid.uuid4())
             self._con.execute(
                 "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,"
                 "source,fencing_token,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (eid, r["task_id"], run_id, r["mission_id"], kind, path, sha256, source,
+                (eid, run["task_id"], run_id, run["mission_id"], kind, path, sha256, source,
                  token, utcnow()))
             return eid
 
@@ -404,9 +613,22 @@ class MissionStore:
 
     def mark_receipt(self, mission_id: str, kind: str, key: str, status: str,
                      error: str | None = None) -> None:
-        if status not in ("pending", "delivered", "failed", "unknown"):
+        """Advance one receipt's lifecycle.
+
+        pending -> delivered/failed/unknown; delivered is terminal;
+        failed/unknown -> pending (retry) or delivered is allowed.
+        """
+        if status not in RECEIPT_STATUSES:
             raise StoreError(f"status receipt tidak sah: {status}")
         with self.immediate():
+            row = self._con.execute(
+                "SELECT status FROM delivery_receipts WHERE mission_id=? AND kind=? "
+                "AND idempotency_key=?", (mission_id, kind, key)).fetchone()
+            if row is None:
+                raise StoreError(f"receipt tidak ada: {mission_id}/{kind}/{key}")
+            cur = row["status"]
+            if status != cur and status not in RECEIPT_ALLOWED.get(cur, set()):
+                raise StoreError(f"transisi receipt tidak sah: {cur} -> {status}")
             self._con.execute(
                 "UPDATE delivery_receipts SET status=?, attempts=attempts+1, error=?, "
                 "updated_at=?, delivered_at=CASE WHEN ?='delivered' THEN ? ELSE delivered_at END "
@@ -418,11 +640,16 @@ class MissionStore:
         """Final reconciliation against the requirement manifest."""
         with self.immediate():
             m = self.get_mission(mission_id)
-            if MissionState(m["status"]) is not MissionState.RECONCILING:
+            cur = MissionState(m["status"])
+            if cur in _MISSION_TERMINAL:
+                # Never overwrite a terminal state (STOPPED/FAILED/COMPLETED...).
+                return cur.value, []
+            if cur not in _RECONCILABLE:
+                mission(cur, MissionState.RECONCILING)  # legal table
                 self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                                   (MissionState.RECONCILING.value, utcnow(), mission_id))
-                self._event("transition", actor, mission_id=mission_id, frm=m["status"],
-                            to=MissionState.RECONCILING, detail="semua task terminal")
+                self._event("transition", actor, mission_id=mission_id, frm=cur,
+                            to=MissionState.RECONCILING, detail="reconciliation diminta")
             required = {row["task_id"]: TaskState(row["status"]) for row in self.tasks(mission_id)}
             ok, pending = mission_may_complete(required)
             final = MissionState.COMPLETED if ok else MissionState.FAILED

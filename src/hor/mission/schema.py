@@ -140,21 +140,82 @@ BEFORE INSERT ON evidence FOR EACH ROW
 WHEN (SELECT mission_id FROM tasks WHERE task_id = NEW.task_id) <> NEW.mission_id
 BEGIN SELECT RAISE(ABORT, 'evidence mission_id does not match task mission_id'); END;
 
+CREATE TRIGGER IF NOT EXISTS trg_verification_identity_consistency
+BEFORE INSERT ON verifications FOR EACH ROW
+WHEN NEW.run_id IS NOT NULL AND NOT EXISTS (
+     SELECT 1 FROM runs r WHERE r.run_id = NEW.run_id AND r.task_id = NEW.task_id)
+BEGIN SELECT RAISE(ABORT, 'verification run_id does not belong to task_id'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_resource_lock_run_consistency
+BEFORE INSERT ON resource_locks FOR EACH ROW
+WHEN NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id = NEW.run_id
+                 AND r.task_id = NEW.task_id AND r.fencing_token = NEW.fencing_token)
+BEGIN SELECT RAISE(ABORT, 'resource lock run/task/token do not match'); END;
+
 CREATE TRIGGER IF NOT EXISTS trg_tasks_touch
 AFTER UPDATE ON tasks FOR EACH ROW
 BEGIN UPDATE tasks SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE task_id = NEW.task_id; END;
 """
 
 
+_TABLE_ORDER = ("missions", "tasks", "runs", "leases", "fencing_counters", "evidence",
+                "verifications", "delivery_receipts", "events", "resource_locks")
+
+
+def _expected_columns() -> dict[str, list[tuple[str, str]]]:
+    """(column, declared type) per table, read from the canonical _BASE DDL."""
+    con = sqlite3.connect(":memory:")
+    try:
+        con.executescript(_BASE)
+        out = {}
+        for table in _TABLE_ORDER:
+            out[table] = [(r[1], r[2].upper()) for r in con.execute(f"PRAGMA table_info({table})")]
+        return out
+    finally:
+        con.close()
+
+
+def missing_columns(con: sqlite3.Connection) -> dict[str, list[str]]:
+    """Columns the canonical schema declares but this database lacks."""
+    out: dict[str, list[str]] = {}
+    for table, expected in _expected_columns().items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if not have:
+            continue  # table absent: _BASE creates it (CREATE TABLE IF NOT EXISTS)
+        missing = [name for name, _ in expected if name not in have]
+        if missing:
+            out[table] = missing
+    return out
+
+
 def apply_schema(con: sqlite3.Connection) -> None:
-    """Create the schema at the latest version (idempotent)."""
-    con.executescript(_BASE)
-    con.executescript(_TRIGGERS)
-    row = con.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
-    if row is None:
-        con.execute("INSERT INTO schema_meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
-    elif int(row[0]) < SCHEMA_VERSION:
-        migrate(con, int(row[0]))
+    """Bring the database to the latest schema (idempotent).
+
+    A database that predates ``schema_meta`` (or carries an older version) is
+    migrated by column completeness, not by trusting the version number alone.
+    An unsupported/newer version is rejected instead of silently upgraded.
+    """
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone()
+    current = 0
+    if exists is not None:
+        current = installed_version(con)
+        if current > SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(
+                f"schema versi {current} tidak didukung (maksimum {SCHEMA_VERSION}): "
+                "database dibuat oleh versi yang lebih baru")
+    con.executescript(_BASE)          # missing tables only
+    # Completeness, not the version number, decides whether to migrate:
+    # a database can claim the latest version while a column is missing (HOR-019).
+    if current < SCHEMA_VERSION or missing_columns(con):
+        migrate(con, current)        # adds missing columns, then bumps the version
+    con.executescript(_TRIGGERS)      # after migration: triggers reference new columns
+    remaining = missing_columns(con)
+    if remaining:
+        raise sqlite3.DatabaseError(f"skema tidak lengkap setelah migrasi: {remaining}")
+    if installed_version(con) != SCHEMA_VERSION:
+        raise sqlite3.DatabaseError(
+            f"versi skema {installed_version(con)} != {SCHEMA_VERSION}")
 
 
 def installed_version(con: sqlite3.Connection) -> int:
@@ -165,16 +226,35 @@ def installed_version(con: sqlite3.Connection) -> int:
 def migrate(con: sqlite3.Connection, from_version: int) -> int:
     """Apply migrations in order. Returns the resulting version.
 
+    Runs in one transaction when the caller is not already in one: either the
+    whole migration is applied or none of it is.
+
     v2 -> v3: add dispatch marker, retry policy, fencing counters, resource locks.
+    Unknown/older versions are handled by column completeness, so a database
+    without ``schema_meta`` is upgraded for real instead of being trusted.
     """
-    v = from_version
-    if v < 3:
-        cols = {r[1] for r in con.execute("PRAGMA table_info(runs)")}
-        if "dispatch_attempted_at" not in cols:
-            con.execute("ALTER TABLE runs ADD COLUMN dispatch_attempted_at TEXT")
-        tcols = {r[1] for r in con.execute("PRAGMA table_info(tasks)")}
-        if "retry_policy" not in tcols:
-            con.execute("ALTER TABLE tasks ADD COLUMN retry_policy TEXT NOT NULL DEFAULT 'never'")
-        v = 3
-    con.execute("UPDATE schema_meta SET value=? WHERE key='schema_version'", (str(v),))
-    return v
+    if from_version > SCHEMA_VERSION:
+        raise sqlite3.DatabaseError(f"schema versi {from_version} tidak didukung")
+    own_txn = not con.in_transaction
+    if own_txn:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        expected = _expected_columns()
+        for table, columns in missing_columns(con).items():
+            declarations = dict(expected[table])
+            for col in columns:
+                decl = declarations[col]
+                if "NOT NULL" in decl and "DEFAULT" not in decl:
+                    raise sqlite3.DatabaseError(
+                        f"kolom wajib {table}.{col} tidak dapat ditambahkan secara aman")
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        con.execute("INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', '0')")
+        con.execute("UPDATE schema_meta SET value=? WHERE key='schema_version'",
+                    (str(SCHEMA_VERSION),))
+        if own_txn:
+            con.execute("COMMIT")
+    except BaseException:
+        if own_txn:
+            con.execute("ROLLBACK")
+        raise
+    return SCHEMA_VERSION

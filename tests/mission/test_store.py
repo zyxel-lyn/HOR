@@ -6,6 +6,7 @@ mismatch, mid-claim rollback, RUNNING without identity, VERIFIED without a
 record, restart/reopen, dependency persistence, duplicate ids, retry
 exhaustion, resource locks, durable receipts, and reconciliation.
 """
+import hashlib
 import multiprocessing as mp
 import os
 import sqlite3
@@ -96,12 +97,22 @@ class ClaimTests(StoreBase):
             self.store.claim("B")
 
     def test_claim_after_dependency_verified(self):
+        """A dependency must really be VERIFIED (via verify_and_attach).
+
+        finish_run alone only reaches VERIFYING; this test used to assume it
+        set VERIFIED, which WP-03R (HOR-010) forbids.
+        """
         self.add("A")
         self.add("B", deps=["A"])
         c = self.store.claim("A")
+        self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
+        sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         self.store.finish_run(c.run_id, c.fencing_token,
-                              RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS),
-                              artifact_path=__file__, artifact_sha256="sha-a")
+                              RunFacts(0, True, "stop", answer="ok"))
+        self.assertEqual(self.store.get_task("A")["status"], "VERIFYING")
+        self.store.verify_and_attach("A", c.run_id, c.fencing_token,
+                                     {"machine_ok": 1, "semantic_ok": 1, "verifier": "rev",
+                                      "artifact_path": __file__, "artifact_sha256": sha})
         self.assertEqual(self.store.get_task("A")["status"], "VERIFIED")
         self.assertEqual(self.store.claim("B").task_id, "B")
 
@@ -198,7 +209,8 @@ class IdentityAndFencingTests(StoreBase):
         # Finish A so a new claim can happen with a higher token.
         self.store.finish_run(old.run_id, old.fencing_token,
                               RunFacts(1, False, None, outcome=Outcome.OUTCOME_UNKNOWN))
-        self.store.task_to("A", TaskState.READY, "runner", "owner resolved")
+        # BLOCKED -> READY needs an explicit owner resolution (WP-03R).
+        self.store.task_to("A", TaskState.READY, "owner", "owner resolved")
         new = self.store.claim("A")
         self.assertGreater(new.fencing_token, old.fencing_token)
         with self.assertRaises(Exception):
@@ -215,8 +227,10 @@ class IdentityAndFencingTests(StoreBase):
 
 class FinishTests(StoreBase):
     def _blocked(self, facts, **kw):
+        """Claim, record a real worker identity, then finish the run."""
         self.add("A")
         c = self.store.claim("A")
+        self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
         return self.store.finish_run(c.run_id, c.fencing_token, facts, **kw)
 
     def test_unknown_outcome_blocks(self):
@@ -228,18 +242,26 @@ class FinishTests(StoreBase):
         status = self._blocked(RunFacts(0, True, "stop", answer="", outcome=Outcome.EMPTY_OUTPUT))
         self.assertEqual(status, "BLOCKED")
 
-    def test_success_without_artifact_is_partial(self):
-        status = self._blocked(RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS))
-        self.assertEqual(status, "PARTIAL")
+    def test_success_without_artifact_stops_at_verifying(self):
+        """finish_run never decides verification (WP-03R / HOR-010).
 
-    def test_success_with_artifact_is_verified_with_evidence(self):
+        The old expectation was PARTIAL, i.e. a completion decision made
+        without any independent verification step.
+        """
+        status = self._blocked(RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS))
+        self.assertEqual(status, "VERIFYING")
+
+    def test_success_with_artifact_stops_at_verifying_without_evidence(self):
+        """Non-empty path/hash strings are not a verification (WP-03R).
+
+        The old test asserted VERIFIED plus an evidence row from finish_run;
+        HOR-010 moves both to verify_and_attach, which checks the real file.
+        """
         status = self._blocked(RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS),
                                artifact_path=__file__, artifact_sha256="abc123")
-        self.assertEqual(status, "VERIFIED")
-        ev = self.store._con.execute("SELECT kind, sha256, source FROM evidence").fetchall()
-        self.assertEqual(len(ev), 1)
-        self.assertEqual(ev[0]["kind"], "artifact")
-        self.assertEqual(ev[0]["sha256"], "abc123")
+        self.assertEqual(status, "VERIFYING")
+        self.assertEqual(self.store._con.execute(
+            "SELECT COUNT(*) FROM evidence").fetchone()[0], 0)
 
     def test_retry_exhaustion_blocks(self):
         self.add("A", max_attempts=1)
@@ -272,14 +294,25 @@ class TransactionTests(StoreBase):
 
 class DeliveryAndReconciliationTests(StoreBase):
     def test_receipt_lifecycle(self):
+        """delivered is terminal (WP-03R / HOR-017).
+
+        The old version marked a delivered receipt "unknown"; that silently
+        re-opened a terminal delivery, so the retry path is now exercised on a
+        receipt that failed instead.
+        """
         status, new = self.store.open_receipt(self.mid, "final_report", "m:final")
         self.assertEqual((status, new), ("pending", True))
         self.store.mark_receipt(self.mid, "final_report", "m:final", "delivered")
         status, new = self.store.open_receipt(self.mid, "final_report", "m:final")
         self.assertEqual((status, new), ("delivered", False))
-        self.store.mark_receipt(self.mid, "final_report", "m:final", "unknown")
+        with self.assertRaises(StoreError):
+            self.store.mark_receipt(self.mid, "final_report", "m:final", "unknown")
+        self.store.open_receipt(self.mid, "task_result", "t1:1")
+        self.store.mark_receipt(self.mid, "task_result", "t1:1", "unknown")
+        self.store.mark_receipt(self.mid, "task_result", "t1:1", "pending")
         self.assertEqual(self.store._con.execute(
-            "SELECT status FROM delivery_receipts").fetchone()[0], "unknown")
+            "SELECT status FROM delivery_receipts WHERE kind='task_result'").fetchone()[0],
+            "pending")
 
     def test_invalid_receipt_status_rejected(self):
         self.store.open_receipt(self.mid, "final_report", "k")
@@ -294,11 +327,20 @@ class DeliveryAndReconciliationTests(StoreBase):
         self.assertEqual(sorted(pending), ["A", "B"])
 
     def test_reconciliation_completes_when_all_verified(self):
+        """Reconciliation passes only on a real VERIFIED task (WP-03R).
+
+        Previously finish_run with path/hash strings was enough; HOR-010 makes
+        that a false VERIFIED, so the task is verified through the guarded API.
+        """
         self.add("A")
         c = self.store.claim("A")
+        self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
+        sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         self.store.finish_run(c.run_id, c.fencing_token,
-                              RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS),
-                              artifact_path=__file__, artifact_sha256="sha-a")
+                              RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach("A", c.run_id, c.fencing_token,
+                                     {"machine_ok": 1, "semantic_ok": 1, "verifier": "rev",
+                                      "artifact_path": __file__, "artifact_sha256": sha})
         verdict, pending = self.store.reconcile(self.mid)
         self.assertEqual(verdict, "COMPLETED")
         self.assertEqual(pending, [])

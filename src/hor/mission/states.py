@@ -79,7 +79,9 @@ TASK_ALLOWED: dict[TaskState, set[TaskState]] = {
     TaskState.VERIFYING: {TaskState.VERIFIED, TaskState.PARTIAL,
                           TaskState.FAILED, TaskState.BLOCKED},
     TaskState.FAILED: {TaskState.READY, TaskState.BLOCKED},
-    TaskState.BLOCKED: {TaskState.READY},
+    # BLOCKED -> READY needs an owner resolution (see MissionStore.task_to);
+    # BLOCKED -> PENDING re-arms a never-dispatched attempt (deadline/deferred).
+    TaskState.BLOCKED: {TaskState.READY, TaskState.PENDING},
     TaskState.CANCELLED: {TaskState.BLOCKED},
     TaskState.VERIFIED: set(),
     TaskState.PARTIAL: set(),
@@ -95,6 +97,9 @@ RUN_ALLOWED: dict[RunState, set[RunState]] = {
     RunState.CANCELLED: set(),
     RunState.ORPHANED: set(),
 }
+
+# Actors allowed to resolve a blocked task or adjudicate a task state.
+OWNER_ACTORS = frozenset({"owner"})
 
 TASK_SUCCESS = {TaskState.VERIFIED}
 TASK_TERMINAL = {TaskState.VERIFIED, TaskState.PARTIAL, TaskState.BLOCKED,
