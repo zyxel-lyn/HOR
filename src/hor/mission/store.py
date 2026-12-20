@@ -247,6 +247,17 @@ class MissionStore:
             raise StoreError(f"task tidak ada: {task_id}")
         return row
 
+    def get_run(self, run_id: str) -> sqlite3.Row:
+        r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if r is None:
+            raise StoreError(f"run tidak ada: {run_id}")
+        return r
+
+    def accepted_hashes(self, task_id: str) -> list[str]:
+        """Artifact hashes already accepted for this task (reuse detection)."""
+        return [row[0] for row in self._con.execute(
+            "SELECT sha256 FROM evidence WHERE task_id=? AND sha256 IS NOT NULL", (task_id,))]
+
     def tasks(self, mission_id: str) -> list[sqlite3.Row]:
         return self._con.execute(
             "SELECT * FROM tasks WHERE mission_id=? ORDER BY manifest_pos, task_id",

@@ -28,6 +28,12 @@ from .states import MissionState, TaskState
 from .store import Claim, MissionStore, RunFacts
 from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
+from .verify import Reviewer, VerificationRequest, machine_verify
+
+# Acceptance policies (WP-06R/HOR-021): deterministic is only used when a
+# mission explicitly declares that its requirement is fully deterministic.
+ACCEPTANCE_DETERMINISTIC = "deterministic"
+ACCEPTANCE_SEMANTIC = "semantic"
 
 # A verification function receives (task_id, run_id, artifact_path) and returns
 # (machine_ok, semantic_ok, reason). WP-06 owns the general engine; a mission
@@ -80,12 +86,19 @@ class RunnerResult:
 
 class MissionRunner:
     def __init__(self, store: MissionStore, adapter: AdapterLike, workspace: str,
-                 verifier: Verifier, provider_model: str, evidence_dir: str | None = None):
+                 verifier: Verifier | None, provider_model: str,
+                 evidence_dir: str | None = None,
+                 acceptance: str = ACCEPTANCE_SEMANTIC,
+                 reviewer: Reviewer | None = None):
         self.store = store
         self.adapter = adapter
         self.workspace = str(Path(workspace))
         self.verifier = verifier
         self.provider_model = provider_model
+        self.acceptance = acceptance
+        self.reviewer = reviewer
+        self.expected: dict[str, str] = {}
+        self.baseline: dict[str, str] = {}
         self.evidence_dir = str(Path(evidence_dir or Path(self.workspace) / "evidence"))
         self._worker: WorkerLike | None = None
         self._t0 = time.time()
@@ -165,7 +178,8 @@ class MissionRunner:
                                     workspace=self.workspace, kind=self.adapter.kind,
                                     provider_model=self.provider_model, attempt=claim.attempt,
                                     timeout_s=int(min(task_timeout_s, remaining)),
-                                    retry_policy=RetryPolicy(row["retry_policy"]))
+                                    retry_policy=RetryPolicy(row["retry_policy"]),
+                                    run_id=claim.run_id)
                 try:
                     live = self.adapter.spawn(req)
                 except Exception as e:  # noqa: BLE001
@@ -202,6 +216,20 @@ class MissionRunner:
                     heartbeat_s=heartbeat_s)
                 self._worker = None
                 result = self.adapter.parse(live, exit_code=exit_code, timed_out=timed_out, req=req)
+                # HOR-022: a result from a different run is not this run's result.
+                result_run_id = getattr(result, "run_id", None) or getattr(live, "run_id", None)
+                if result_run_id != claim.run_id:
+                    self.store.mark_run_facts(
+                        claim.run_id, claim.fencing_token,
+                        RunFacts(exit_code=exit_code, agent_end=False, final_stop_reason=None,
+                                 error=f"run id tidak cocok: {result_run_id} != {claim.run_id}"))
+                    res.runs.append({"task_id": tid, "run_id": claim.run_id,
+                                     "worker_pid": live.pid, "worker_created_epoch_ms": live.created_ms,
+                                     "exit_code": exit_code, "outcome": "RUN_ID_MISMATCH"})
+                    self._log(res, tid, "RUNNING", "BLOCKED")
+                    res.status = "BLOCKED"
+                    res.reason = f"run id worker tidak cocok untuk {tid}"
+                    break
                 self.store.mark_run_facts(
                     claim.run_id, claim.fencing_token,
                     RunFacts(exit_code=result.exit_code, agent_end=result.agent_end,
@@ -212,22 +240,10 @@ class MissionRunner:
                                  "exit_code": exit_code, "timed_out": timed_out,
                                  "outcome": result.outcome.value})
 
-                # 6. verification gate (independent; never worker self-attestation)
+                # 6. verification pipeline: persisted facts -> machine checks ->
+                #    independent adjudication -> atomic evidence attachment
                 if result.outcome is Outcome.SUCCESS:
-                    artifact = self._artifact_for(tid)
-                    if artifact and Path(artifact).is_file():
-                        machine_ok, semantic_ok, reason = self.verifier(tid, claim.run_id, artifact)
-                        sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
-                        self.store.verify_and_attach(
-                            tid, claim.run_id, claim.fencing_token,
-                            {"machine_ok": bool(machine_ok), "semantic_ok": bool(semantic_ok),
-                             "artifact_path": artifact, "artifact_sha256": sha,
-                             "verifier": "hor-fixture-verifier"})
-                        self._log(res, tid, "VERIFYING",
-                                  "VERIFIED" if (machine_ok and semantic_ok) else "FAILED")
-                    else:
-                        self.store.task_to(tid, TaskState.PARTIAL, "runner", "tidak ada artefak")
-                        self._log(res, tid, "VERIFYING", "PARTIAL")
+                    self._verify(res, tid, claim)
                 elif result.outcome is Outcome.FAILED_RETRYABLE:
                     self._log(res, tid, "RUNNING", "READY")
                 else:
@@ -296,8 +312,87 @@ class MissionRunner:
     _artifacts: dict[str, str] = {}
     _verified_at: float | None = None
 
-    def register_artifact(self, task_id: str, path: str) -> None:
+    def _verify(self, res: "RunnerResult", tid: str, claim: "Claim") -> None:
+        """Run the real verification pipeline for one finished attempt.
+
+        The expected path comes from the manifest registered by the mission,
+        containment is checked before reading, identity and fencing come from
+        the store, and a task is only VERIFIED when the machine checks pass and
+        the acceptance policy is satisfied. A missing semantic reviewer leaves
+        the task waiting for adjudication, never VERIFIED.
+        """
+        artifact = self._artifact_for(tid)
+        expected = self.expected.get(tid)
+        if artifact is None or expected is None:
+            self.store.task_to(tid, TaskState.PARTIAL, "runner", "manifest/artefak tidak tersedia")
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+            return
+        # The manifest declares where the artifact belongs; a worker that wrote
+        # somewhere else has not produced the expected artifact (HOR-020).
+        workspace_root = Path(self.workspace).resolve()
+        target = Path(artifact).resolve()
+        try:
+            target.relative_to(workspace_root)
+        except ValueError:
+            self.store.task_to(tid, TaskState.PARTIAL, "runner", "artefak di luar workspace")
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+            return
+        run = self.store.get_run(claim.run_id)
+        request = VerificationRequest(
+            mission_id=run["mission_id"], task_id=tid, run_id=claim.run_id,
+            workspace=self.workspace, run_task_id=run["task_id"],
+            run_mission_id=run["mission_id"], run_status=run["status"],
+            worker_identity=run["adapter"], artifact_path=artifact,
+            expected_content=expected,
+            baseline_sha256=self.baseline.get(tid),
+            already_accepted=tuple(self.store.accepted_hashes(tid)),
+        )
+        verdict = machine_verify(request)
+        if not verdict.ok:
+            self.store.task_to(tid, TaskState.PARTIAL, "runner",
+                               "verifikasi mesin gagal: " + ",".join(verdict.failed()))
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+            return
+        content = Path(artifact).read_text(encoding="utf-8", errors="replace")
+        if self.acceptance is ACCEPTANCE_DETERMINISTIC:
+            # The mission declared that deterministic acceptance is enough.
+            semantic_ok, reviewer, reason = True, "deterministic-acceptance-policy", "policy deterministik"
+        elif self.reviewer is not None:
+            raw = self.reviewer.adjudicate(request, content)
+            if not (isinstance(raw, tuple) and len(raw) == 2
+                    and isinstance(raw[0], bool) and isinstance(raw[1], str)):
+                self.store.task_to(tid, TaskState.PARTIAL, "runner", "hasil reviewer tidak valid")
+                self._log(res, tid, "VERIFYING", "PARTIAL")
+                return
+            semantic_ok, reason = raw
+            reviewer = self.reviewer.identity
+        else:
+            # Needs adjudication that does not exist yet: wait, do not verify.
+            self.store.task_to(tid, TaskState.PARTIAL, "runner", "menunggu adjudikasi reviewer")
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+            return
+        self.store.verify_and_attach(
+            tid, claim.run_id, claim.fencing_token,
+            {"machine_ok": True, "semantic_ok": semantic_ok,
+             "artifact_path": artifact, "artifact_sha256": verdict.artifact_sha256,
+             "verifier": reviewer})
+        self._log(res, tid, "VERIFYING", "VERIFIED" if semantic_ok else "FAILED")
+
+    def register_artifact(self, task_id: str, path: str, expected_content: str | None = None) -> None:
+        """Declare the trusted manifest entry, with a baseline taken BEFORE dispatch.
+
+        The baseline is a hash of whatever already exists at that path, so an
+        untouched pre-existing artifact cannot be mistaken for fresh work
+        (HOR-020). Timestamps are never used as freshness evidence.
+        """
         self._artifacts[task_id] = path
+        if expected_content is not None:
+            self.expected[task_id] = expected_content
+        p = Path(path)
+        if p.is_file():
+            self.baseline[task_id] = hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            self.baseline.pop(task_id, None)
 
     def _artifact_for(self, task_id: str) -> str | None:
         return self._artifacts.get(task_id)

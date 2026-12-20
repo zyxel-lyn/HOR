@@ -97,6 +97,16 @@ CREATE TABLE IF NOT EXISTS resource_locks (
 """
 
 _TRIGGERS = """
+CREATE TRIGGER IF NOT EXISTS trg_lease_task_must_match_run_ins
+BEFORE INSERT ON leases FOR EACH ROW
+WHEN (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'lease run_id belongs to another task'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_lease_task_must_match_run_upd
+BEFORE UPDATE ON leases FOR EACH ROW
+WHEN (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'lease run_id belongs to another task'); END;
+
 CREATE TRIGGER IF NOT EXISTS trg_lease_token_must_match_run
 BEFORE INSERT ON leases FOR EACH ROW
 WHEN (SELECT fencing_token FROM runs WHERE run_id = NEW.run_id) <> NEW.fencing_token
@@ -243,6 +253,37 @@ def installed_version(con: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
+# Defaults that existing rows must actually have after a migration. A column
+# that exists but is NULL for legacy rows is not a migrated database (HOR-025).
+_REQUIRED_DEFAULTS = {
+    "tasks": {"priority": "0", "manifest_pos": "0", "retry_policy": "'NEVER'"},
+    "missions": {"tasks_done": "0"},
+}
+
+
+def _backfill_and_validate(con: sqlite3.Connection) -> None:
+    """Fill defaults in legacy rows, then prove the result is usable.
+
+    Raises sqlite3.DatabaseError when a required value still cannot be
+    established: an explicitly refused migration is better than a database that
+    reports a version it cannot honour.
+    """
+    for table, cols in _REQUIRED_DEFAULTS.items():
+        present = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for col, default in cols.items():
+            if col not in present:
+                continue
+            con.execute(f"UPDATE {table} SET {col} = {default} WHERE {col} IS NULL")
+            left = con.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IS NULL").fetchone()[0]
+            if left:
+                raise sqlite3.DatabaseError(
+                    f"migrasi tidak aman: {table}.{col} masih NULL pada {left} baris")
+    # The schema must also be able to hold the canonical constraints.
+    bad = con.execute("SELECT COUNT(*) FROM tasks WHERE status IS NULL OR mission_id IS NULL").fetchone()[0]
+    if bad:
+        raise sqlite3.DatabaseError(f"migrasi tidak aman: {bad} task tanpa identitas/status")
+
+
 def migrate(con: sqlite3.Connection, from_version: int) -> int:
     """Apply migrations in order. Returns the resulting version.
 
@@ -268,6 +309,10 @@ def migrate(con: sqlite3.Connection, from_version: int) -> int:
                     raise sqlite3.DatabaseError(
                         f"kolom wajib {table}.{col} tidak dapat ditambahkan secara aman")
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # HOR-025: SQLite's ADD COLUMN keeps NOT NULL/DEFAULT only for columns that
+        # declare them, and existing rows silently get NULL. Backfill and validate
+        # the ACTUAL schema instead of trusting that the column name now exists.
+        _backfill_and_validate(con)
         con.execute("INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', '0')")
         con.execute("UPDATE schema_meta SET value=? WHERE key='schema_version'",
                     (str(SCHEMA_VERSION),))

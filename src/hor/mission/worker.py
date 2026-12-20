@@ -55,6 +55,10 @@ class WorkerRequest:
     attempt: int = 1
     retry_policy: RetryPolicy = RetryPolicy.NEVER
     env: dict[str, str] = field(default_factory=dict)
+    # HOR-022: the canonical run id comes from the persistent store, so the
+    # request, the raw log directory, the evidence and the worker identity all
+    # share one identity. Adapters must not invent their own.
+    run_id: str | None = None
 
 
 @dataclass(frozen=True)

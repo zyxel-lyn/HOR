@@ -30,6 +30,8 @@ from hor.mission.worker import (
 from hor.adapters.base import AdapterError, WorkerHandle, process_identity, read_text
 
 DEFAULT_MODEL = "hrt/deepseek-v4.1-flash-1214"
+# Bounded capture: the pipe is drained to disk, never accumulated in memory.
+MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 
 
 def find_omp() -> list[str]:
@@ -94,26 +96,45 @@ class LiveWorker:
     """A running child: pipe capture persisted to disk, plus a real wait()."""
 
     def __init__(self, proc: subprocess.Popen, stdout_path: str, stderr_path: str,
-                 run_id: str, created_ms: int, kind: WorkerKind):
+                 run_id: str, created_ms: int, kind: WorkerKind, max_bytes: int = MAX_CAPTURE_BYTES):
         self.proc = proc
         self.run_id = run_id
         self.created_ms = created_ms
         self.kind = kind
         self.stdout_path = stdout_path
         self.stderr_path = stderr_path
-        self._chunks: list[bytes] = []
-        self._t_out = threading.Thread(target=self._drain, args=(proc.stdout, self._chunks), daemon=True)
-        self._err_chunks: list[bytes] = []
-        self._t_err = threading.Thread(target=self._drain, args=(proc.stderr, self._err_chunks), daemon=True)
+        # Written as they arrive: raw output exists while the worker still runs,
+        # and a crash keeps whatever was captured (HOR-023).
+        self._out = open(stdout_path, "ab", buffering=0)
+        self._err = open(stderr_path, "ab", buffering=0)
+        self.capture = {"bytes": 0, "truncated": False, "errors": []}
+        self._lock = threading.Lock()
+        self._t_out = threading.Thread(target=self._drain, args=(proc.stdout, self._out), daemon=True)
+        self._t_err = threading.Thread(target=self._drain, args=(proc.stderr, self._err), daemon=True)
         self._t_out.start()
         self._t_err.start()
 
-    @staticmethod
-    def _drain(stream, sink: list[bytes]) -> None:
+    def _drain(self, stream, sink) -> None:
+        """Copy a pipe to disk with a size cap. Never buffers the whole output."""
         if stream is None:
             return
-        for chunk in iter(lambda: stream.read(4096), b""):
-            sink.append(chunk)
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    if self.capture["bytes"] >= MAX_CAPTURE_BYTES:
+                        self.capture["truncated"] = True
+                        continue
+                    allowed = chunk[:MAX_CAPTURE_BYTES - self.capture["bytes"]]
+                    sink.write(allowed)
+                    self.capture["bytes"] += len(allowed)
+                    if len(allowed) < len(chunk):
+                        self.capture["truncated"] = True
+        except (OSError, ValueError) as e:
+            with self._lock:
+                self.capture["errors"].append(str(e)[:200])
 
     @property
     def pid(self) -> int:
@@ -161,13 +182,28 @@ class LiveWorker:
         except (subprocess.TimeoutExpired, OSError):
             pass                     # reported by the caller via exit_code=None
 
+    def close_streams(self) -> None:
+        self._t_out.join(30)
+        self._t_err.join(30)
+        for f in (self._out, self._err):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    def capture_status(self) -> dict:
+        """What was captured: complete, truncated, or failed."""
+        with self._lock:
+            status = dict(self.capture)
+        status["complete"] = not status["truncated"] and not status["errors"]
+        return status
+
     def persist(self) -> tuple[str, str]:
-        """Write the captured bytes to disk (raw output preserved)."""
-        out = b"".join(self._chunks)
-        err = b"".join(self._err_chunks)
-        Path(self.stdout_path).write_bytes(out)
-        Path(self.stderr_path).write_bytes(err)
-        return out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        """Return the raw output already on disk (no rewrite, bounded memory)."""
+        self.close_streams()
+        out = Path(self.stdout_path).read_text(encoding="utf-8", errors="replace")
+        err = Path(self.stderr_path).read_text(encoding="utf-8", errors="replace")
+        return out, err
 
 
 class OmpAdapter:
@@ -180,7 +216,8 @@ class OmpAdapter:
         model = req.provider_model or DEFAULT_MODEL
         if "/" not in model:
             raise AdapterError(f"model '{model}' tanpa prefix provider: fallback tidak diizinkan")
-        run_id = str(uuid.uuid4())
+        # HOR-022: one canonical run id, owned by the persistent store.
+        run_id = req.run_id or str(uuid.uuid4())
         out_dir = Path(req.workspace) / ".hor_runs" / run_id
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = [*self.argv, "-p", req.instruction, "--mode", "json",

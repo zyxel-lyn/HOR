@@ -168,7 +168,15 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(Path(live.stdout_path).is_relative_to(Path(tmp).resolve()))
 
 
-@unittest.skipUnless(find_omp(), "OMP tidak tersedia")
+def _omp_available() -> bool:
+    """Never raises at import time: discovery must work without OMP installed."""
+    try:
+        return bool(find_omp())
+    except AdapterError:
+        return False
+
+
+@unittest.skipUnless(_omp_available(), "OMP tidak terpasang: integration test dilewati")
 class RealOmpDiscovery(unittest.TestCase):
     def test_omp_binary_is_found_absolutely(self):
         argv = find_omp()

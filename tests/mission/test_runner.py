@@ -70,7 +70,8 @@ class FakeAdapter:
         if self.spawn_error:
             raise RuntimeError(self.spawn_error)
         FakeAdapter._pid += 1
-        live = FakeLive(req.task_id, FakeAdapter._pid, 1797696267459, self.behaviour, req.workspace)
+        live = FakeLive(req.run_id or req.task_id, FakeAdapter._pid, 1797696267459,
+                        self.behaviour, req.workspace)
         live.artifact = self.artifacts.get(req.task_id, f"{req.task_id}.out")
         return live
 
@@ -113,9 +114,11 @@ class Base(unittest.TestCase):
     def runner(self, behaviour="success"):
         adapter = FakeAdapter(behaviour)
         r = MissionRunner(self.store, adapter, self.tmp, artifact_verifier,
-                          "hrt/deepseek-v4.1-flash-1214")
+                          "hrt/deepseek-v4.1-flash-1214",
+                          acceptance="deterministic")   # fixture mission: fully deterministic
         for t in ("A", "B", "C"):
-            r.register_artifact(t, str(Path(self.tmp) / f"{t}.out"))
+            r.register_artifact(t, str(Path(self.tmp) / f"{t}.out"),
+                                expected_content=f"isi {t}.out")
         return r
 
 
@@ -204,7 +207,8 @@ class PlannerCounterexampleTests(Base):
         """Spawn failure: no false READY, evidence kept, task not left RUNNING."""
         self.mission()
         r = MissionRunner(self.store, FakeAdapter(spawn_error="exe tidak ditemukan"), self.tmp,
-                          artifact_verifier, "hrt/deepseek-v4.1-flash-1214")
+                          artifact_verifier, "hrt/deepseek-v4.1-flash-1214",
+                          acceptance="deterministic")
         res = r.run(self.mid, max_tasks=5, deadline_s=60)
         # The mission may stay resumable; the TASK must never look READY or RUNNING.
         self.assertNotIn(self.store.get_task("A")["status"], ("READY", "RUNNING", "VERIFIED"))
@@ -218,7 +222,8 @@ class PlannerCounterexampleTests(Base):
         """A worker killed by timeout must not be recorded as SUCCESS."""
         self.mission()
         r = MissionRunner(self.store, FakeAdapter(behaviour="timeout"), self.tmp,
-                          artifact_verifier, "hrt/deepseek-v4.1-flash-1214")
+                          artifact_verifier, "hrt/deepseek-v4.1-flash-1214",
+                          acceptance="deterministic")
         res = r.run(self.mid, max_tasks=5, deadline_s=60, task_timeout_s=5)
         self.assertTrue(res.runs[0]["timed_out"])
         self.assertNotEqual(res.runs[0]["outcome"], "SUCCESS")
@@ -228,7 +233,7 @@ class PlannerCounterexampleTests(Base):
         """No new worker starts after the mission deadline."""
         self.mission()
         r = MissionRunner(self.store, FakeAdapter(), self.tmp, artifact_verifier,
-                          "hrt/deepseek-v4.1-flash-1214")
+                          "hrt/deepseek-v4.1-flash-1214", acceptance="deterministic")
         res = r.run(self.mid, max_tasks=5, deadline_s=0)     # already exhausted
         self.assertEqual(res.processed, 0)
         self.assertEqual(self.store.get_task("A")["status"], "PENDING")
@@ -238,7 +243,7 @@ class PlannerCounterexampleTests(Base):
         """The lease is renewed while the worker runs (heartbeat)."""
         self.mission()
         r = MissionRunner(self.store, FakeAdapter(), self.tmp, artifact_verifier,
-                          "hrt/deepseek-v4.1-flash-1214")
+                          "hrt/deepseek-v4.1-flash-1214", acceptance="deterministic")
         before = None
         res = r.run(self.mid, max_tasks=1, deadline_s=60, heartbeat_s=1)
         self.assertEqual(res.status, "BOUNDED")
@@ -248,7 +253,7 @@ class PlannerCounterexampleTests(Base):
         """The claim records the real runner pid, not a placeholder."""
         self.mission()
         r = MissionRunner(self.store, FakeAdapter(), self.tmp, artifact_verifier,
-                          "hrt/deepseek-v4.1-flash-1214")
+                          "hrt/deepseek-v4.1-flash-1214", acceptance="deterministic")
         r.run(self.mid, max_tasks=1, deadline_s=60)
         # The lease is released when the run ends; the claim event is the durable record.
         detail = self.store._con.execute(
