@@ -76,6 +76,66 @@ class StreamParsingTests(unittest.TestCase):
         agent_end, _, _ = parse_stream(raw)
         self.assertTrue(agent_end)
 
+    def test_final_silent_wins_over_progress_text(self):
+        """HOR-002/WP-04B: earlier progress must not turn a final [SILENT] into SUCCESS."""
+        raw = "\n".join([
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                          "content": [{"type": "text", "text": "mengerjakan..."}]}}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                          "content": [{"type": "text", "text": "[SILENT]"}]}}),
+            json.dumps({"type": "agent_end"}),
+        ])
+        agent_end, stop, answer = parse_stream(raw)
+        self.assertEqual(answer, "[SILENT]")
+        self.assertNotEqual(classify(0, agent_end, stop, answer=answer), Outcome.SUCCESS)
+
+    def test_non_object_json_is_ignored(self):
+        self.assertEqual(parse_stream('["x"]\n123\n"teks"\nnull'), (False, None, ""))
+
+    def test_agent_end_before_final_message_is_not_trusted(self):
+        raw = "\n".join([
+            json.dumps({"type": "agent_end"}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                          "content": [{"type": "text", "text": "terlambat"}]}}),
+        ])
+        self.assertFalse(parse_stream(raw)[0])
+
+    def test_malformed_message_shapes(self):
+        raw = "\n".join([
+            json.dumps({"type": "message_end", "message": None}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "content": "bukan list"}}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [None, {"type": "text", "text": "ok"}]}}),
+        ])
+        agent_end, _, answer = parse_stream(raw)
+        self.assertEqual(answer, "ok")
+        self.assertFalse(agent_end)
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_timeout_kills_worker_and_reports(self):
+        """A hanging worker is terminated, not left unmanaged."""
+        tmp = tempfile.mkdtemp(prefix="adapter_hang_")
+        script = Path(tmp) / "hang.py"
+        script.write_text("import time\nprint('mulai', flush=True)\ntime.sleep(120)\n", encoding="utf-8")
+        adapter = OmpAdapter(argv=[sys.executable, str(script)])
+        live = adapter.spawn(req(tmp))
+        t0 = time.time()
+        code, timed_out = live.wait(2)
+        self.assertTrue(timed_out)
+        self.assertLess(time.time() - t0, 60)
+        self.assertIsNotNone(live.proc.poll())     # process is gone
+        res = adapter.parse(live, exit_code=code, timed_out=True)
+        self.assertNotEqual(res.outcome, Outcome.SUCCESS)
+
+    def test_cancel_is_idempotent(self):
+        tmp = tempfile.mkdtemp(prefix="adapter_cancel_")
+        script = Path(tmp) / "hang.py"
+        script.write_text("import time\ntime.sleep(120)\n", encoding="utf-8")
+        live = OmpAdapter(argv=[sys.executable, str(script)]).spawn(req(tmp))
+        live.cancel()
+        live.cancel()                              # second call must not raise
+        self.assertIsNotNone(live.proc.poll())
+
 
 class RequestValidationTests(unittest.TestCase):
     def setUp(self):

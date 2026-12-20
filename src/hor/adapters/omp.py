@@ -50,11 +50,17 @@ def find_omp() -> list[str]:
 
 
 def parse_stream(raw: str) -> tuple[bool, str | None, str]:
-    """Extract (agent_end, final_stop_reason, answer) from an OMP JSON stream."""
-    agent_end = False
+    """Extract (agent_end, final_stop_reason, answer) from an OMP JSON stream.
+
+    Only the LAST assistant message is the answer: earlier progress text must
+    not turn a final ``[SILENT]`` into a success. Non-object JSON lines are
+    ignored, and an ``agent_end`` seen before the last message is not trusted.
+    """
+    agent_end_at: int | None = None
     stop: str | None = None
-    texts: list[str] = []
-    for line in raw.splitlines():
+    last_text: str | None = None
+    last_index = -1
+    for index, line in enumerate(raw.splitlines()):
         line = line.strip()
         if not line:
             continue
@@ -62,17 +68,26 @@ def parse_stream(raw: str) -> tuple[bool, str | None, str]:
             msg = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(msg, dict):        # non-object JSON: skip safely
+            continue
         t = msg.get("type")
         if t == "agent_end":
-            agent_end = True
+            agent_end_at = index
         elif t == "message_end":
-            m = msg.get("message") or {}
-            if m.get("role") == "assistant":
-                stop = m.get("stopReason")
-                for block in (m.get("content") or []):
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        texts.append(str(block.get("text", "")))
-    return agent_end, stop, "\n".join(texts).strip()
+            m = msg.get("message")
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            stop = m.get("stopReason")
+            blocks = m.get("content")
+            texts = [str(b.get("text", "")) for b in (blocks or [])
+                     if isinstance(b, dict) and b.get("type") == "text"]
+            if texts:
+                last_text = "\n".join(texts)
+                last_index = index
+    answer = (last_text or "").strip()
+    # agent_end must come after the final message it closes.
+    agent_end = agent_end_at is not None and agent_end_at > last_index
+    return agent_end, stop, answer
 
 
 class LiveWorker:
@@ -105,7 +120,7 @@ class LiveWorker:
         return self.proc.pid
 
     def wait(self, timeout_s: int) -> tuple[int | None, bool]:
-        """Return (exit_code, timed_out). Kills on timeout."""
+        """Return (exit_code, timed_out). The worker is always reaped."""
         try:
             code = self.proc.wait(timeout=timeout_s)
             self._t_out.join(10)
@@ -113,15 +128,28 @@ class LiveWorker:
             return code, False
         except subprocess.TimeoutExpired:
             self.cancel()
-            return self.proc.wait(timeout=30), True
+            try:
+                return self.proc.wait(timeout=30), True
+            except subprocess.TimeoutExpired:
+                return None, True        # never hang: caller sees "no exit code"
 
     def cancel(self) -> None:
-        if self.proc.poll() is None:
+        """Terminate, then kill if needed. Never leaves an unmanaged worker."""
+        if self.proc.poll() is not None:
+            return
+        try:
             self.proc.terminate()
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+            self.proc.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            pass
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass                     # reported by the caller via exit_code=None
 
     def persist(self) -> tuple[str, str]:
         """Write the captured bytes to disk (raw output preserved)."""
