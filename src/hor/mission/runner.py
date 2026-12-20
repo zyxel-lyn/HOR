@@ -29,6 +29,7 @@ from .store import Claim, MissionStore, RunFacts
 from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
 from .verify import Reviewer, VerificationRequest, machine_verify
+from .recovery import BLOCKED, OWNER_DECIDES, RecoveryPlan, apply_recovery, plan_recovery
 
 # Acceptance policies (WP-06R/HOR-021): deterministic is only used when a
 # mission explicitly declares that its requirement is fully deterministic.
@@ -82,6 +83,8 @@ class RunnerResult:
     runs: list[dict] = field(default_factory=list)
     report_path: str | None = None
     reason: str = ""
+    recovery: RecoveryPlan | None = None
+    recovery_actions: list[str] = field(default_factory=list)
 
 
 class MissionRunner:
@@ -114,16 +117,31 @@ class MissionRunner:
 
     # ---------------------------------------------------------------- run
     def run(self, mission_id: str, max_tasks: int = 5, deadline_s: int = 900,
-            task_timeout_s: int = 300, heartbeat_s: int = 15) -> RunnerResult:
+            task_timeout_s: int = 300, heartbeat_s: int = 15, recover: bool = True) -> RunnerResult:
         res = RunnerResult(mission_id=mission_id, status="UNKNOWN")
         started = time.time()
         m = self.store.get_mission(mission_id)
         if MissionState(m["status"]) is MissionState.PENDING:
             self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "mulai")
+        elif MissionState(m["status"]) is MissionState.COMPLETED:
+            # Nothing left to execute: only the report/receipt may be missing.
+            res.status = "COMPLETED"
+            res.report_path = self._write_report(res)
+            return res
         elif MissionState(m["status"]) is not MissionState.RUNNING:
             res.status = m["status"]
             res.reason = f"mission tidak RUNNING: {m['status']}"
             return res
+
+        if recover:
+            plan = plan_recovery(self.store._con, mission_id)
+            res.recovery = plan
+            actions = apply_recovery(self.store, plan)
+            res.recovery_actions = actions
+            if plan.next_action in (BLOCKED, OWNER_DECIDES):
+                res.status = plan.next_action
+                res.reason = "; ".join(a for a in actions) or plan.next_action
+                return res
 
         runner_pid = os.getpid()
         # Real identity of the runner process, not a placeholder.
@@ -398,21 +416,64 @@ class MissionRunner:
         return self._artifacts.get(task_id)
 
     def _write_report(self, res: RunnerResult) -> str:
+        """One durable report built from the WHOLE mission, written atomically."""
         out = Path(self.evidence_dir)
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"mission-report-{res.mission_id[:8]}.json"
+        con = self.store._con
+        mission = dict(con.execute("SELECT * FROM missions WHERE mission_id=?",
+                                   (res.mission_id,)).fetchone())
+        tasks = [dict(r) for r in con.execute(
+            "SELECT task_id, title, status, attempts, max_attempts, retry_policy "
+            "FROM tasks WHERE mission_id=? ORDER BY manifest_pos, task_id", (res.mission_id,))]
+        runs = [dict(r) for r in con.execute(
+            "SELECT run_id, task_id, attempt, adapter, provider_model, worker_pid, "
+            "worker_created_epoch_ms, status, exit_code, agent_end, final_stop_reason, outcome, "
+            "dispatch_attempted_at, started_at, finished_at FROM runs WHERE mission_id=? "
+            "ORDER BY started_at", (res.mission_id,))]
+        evidence = [dict(r) for r in con.execute(
+            "SELECT task_id, run_id, kind, sha256, bytes, source FROM evidence WHERE mission_id=?",
+            (res.mission_id,))]
+        verifications = [dict(r) for r in con.execute(
+            "SELECT task_id, run_id, artifact_sha256, machine_ok, semantic_ok, verifier "
+            "FROM verifications WHERE task_id IN (SELECT task_id FROM tasks WHERE mission_id=?)",
+            (res.mission_id,))]
         payload = {
             "mission_id": res.mission_id,
-            "status": res.status,
-            "processed": res.processed,
-            "runs": res.runs,
-            "transitions": [{"task": t, "from": f, "to": o, "at_s": s} for t, f, o, s in res.transitions],
+            "mission": mission,
+            "tasks": tasks,
+            "runs": runs,
+            "evidence": evidence,
+            "verifications": verifications,
+            "recovery_actions": res.recovery_actions,
             "generated_by": "hor.mission.runner",
+            "generated_at": __import__("datetime").datetime.now(
+                __import__("datetime").timezone.utc).isoformat(),
         }
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        data = json.dumps(payload, indent=2, default=str).encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        payload["report_sha256"] = digest
+        data = json.dumps(payload, indent=2, default=str).encode("utf-8")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)                 # atomic: no half-written report
         # idempotent receipt: the same key can only be delivered once
         key = f"{res.mission_id}:final"
         status, new = self.store.open_receipt(res.mission_id, "final_report", key)
         if new:
             self.store.mark_receipt(res.mission_id, "final_report", key, "delivered")
         return str(path)
+
+    def pause(self, mission_id: str, reason: str = "diminta owner") -> None:
+        """Prevent new dispatch. A running worker finishes under its own policy."""
+        self.store.mission_to(mission_id, MissionState.PAUSED, "owner", reason)
+
+    def resume(self, mission_id: str, reason: str = "dilanjutkan owner") -> None:
+        self.store.mission_to(mission_id, MissionState.RUNNING, "owner", reason)
+
+    def stop(self, mission_id: str, reason: str = "dihentikan owner") -> None:
+        """Cancel new dispatch and clean up ONLY a worker whose identity is confirmed."""
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker = None
+        self.store.mission_to(mission_id, MissionState.STOPPED, "owner", reason)

@@ -1,0 +1,323 @@
+{
+ "mission_id": "698bb80f-40a9-41c0-a6d0-3e42225364f9",
+ "phase1": {
+  "status": "BOUNDED",
+  "A": "VERIFIED"
+ },
+ "phase2": {
+  "status": "COMPLETED",
+  "processed": 2,
+  "recovery_actions": [],
+  "runs": [
+   {
+    "task_id": "B",
+    "run_id": "5df339d2-d54c-4797-bf5e-e4faa6afc3f8",
+    "worker_pid": 8832,
+    "worker_created_epoch_ms": 1797808285322,
+    "exit_code": 0,
+    "timed_out": false,
+    "outcome": "SUCCESS"
+   },
+   {
+    "task_id": "C",
+    "run_id": "a84f937b-604a-4dbc-8f1b-b8fb76e6e341",
+    "worker_pid": 744,
+    "worker_created_epoch_ms": 1797808296886,
+    "exit_code": 0,
+    "timed_out": false,
+    "outcome": "SUCCESS"
+   }
+  ],
+  "report": "D:\\HOR_WT_V02\\rec_run2\\evidence\\mission-report-698bb80f.json"
+ },
+ "a_runs": 1,
+ "task_status": {
+  "A": "VERIFIED",
+  "B": "VERIFIED",
+  "C": "VERIFIED"
+ },
+ "artifacts_sha256": {
+  "A": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+  "B": "f9bf288d39776b5ce592dae2da3541f549f68bbe4ea360c34706773ce3303d88",
+  "C": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718"
+ },
+ "leases": 0,
+ "locks": 0,
+ "receipts": [
+  [
+   "final_report",
+   "delivered"
+  ]
+ ],
+ "runs": [
+  {
+   "run_id": "eba8cd05-c755-4876-950c-f4be5cb8ab92",
+   "task_id": "A",
+   "attempt": 1,
+   "worker_pid": 5468,
+   "worker_created_epoch_ms": 1797808271129,
+   "status": "EXITED",
+   "exit_code": 0,
+   "agent_end": 1,
+   "outcome": "SUCCESS",
+   "dispatch_attempted_at": "2026-12-20T23:11:11+00:00",
+   "started_at": "2026-12-20T23:11:11+00:00",
+   "finished_at": "2026-12-20T23:11:25+00:00"
+  },
+  {
+   "run_id": "5df339d2-d54c-4797-bf5e-e4faa6afc3f8",
+   "task_id": "B",
+   "attempt": 1,
+   "worker_pid": 8832,
+   "worker_created_epoch_ms": 1797808285322,
+   "status": "EXITED",
+   "exit_code": 0,
+   "agent_end": 1,
+   "outcome": "SUCCESS",
+   "dispatch_attempted_at": "2026-12-20T23:11:25+00:00",
+   "started_at": "2026-12-20T23:11:25+00:00",
+   "finished_at": "2026-12-20T23:11:36+00:00"
+  },
+  {
+   "run_id": "a84f937b-604a-4dbc-8f1b-b8fb76e6e341",
+   "task_id": "C",
+   "attempt": 1,
+   "worker_pid": 744,
+   "worker_created_epoch_ms": 1797808296886,
+   "status": "EXITED",
+   "exit_code": 0,
+   "agent_end": 1,
+   "outcome": "SUCCESS",
+   "dispatch_attempted_at": "2026-12-20T23:11:36+00:00",
+   "started_at": "2026-12-20T23:11:36+00:00",
+   "finished_at": "2026-12-20T23:11:44+00:00"
+  }
+ ],
+ "tasks": [
+  {
+   "task_id": "A",
+   "status": "VERIFIED",
+   "attempts": 1
+  },
+  {
+   "task_id": "B",
+   "status": "VERIFIED",
+   "attempts": 1
+  },
+  {
+   "task_id": "C",
+   "status": "VERIFIED",
+   "attempts": 1
+  }
+ ],
+ "events": [
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": null,
+   "kind": "mission_created",
+   "from_state": null,
+   "to_state": "PENDING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": null,
+   "kind": "transition",
+   "from_state": "PENDING",
+   "to_state": "RUNNING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "PENDING",
+   "to_state": "READY",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "READY",
+   "to_state": "CLAIMED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "CLAIMED",
+   "to_state": "DISPATCHED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:11+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "DISPATCHED",
+   "to_state": "RUNNING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "RUNNING",
+   "to_state": "VERIFYING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "A",
+   "kind": "transition",
+   "from_state": "VERIFYING",
+   "to_state": "VERIFIED",
+   "actor": "verifier"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": null,
+   "kind": "transition",
+   "from_state": "RUNNING",
+   "to_state": "RECONCILING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": null,
+   "kind": "reconciliation",
+   "from_state": null,
+   "to_state": "RUNNING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "PENDING",
+   "to_state": "READY",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "READY",
+   "to_state": "CLAIMED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "CLAIMED",
+   "to_state": "DISPATCHED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:25+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "DISPATCHED",
+   "to_state": "RUNNING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "RUNNING",
+   "to_state": "VERIFYING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "B",
+   "kind": "transition",
+   "from_state": "VERIFYING",
+   "to_state": "VERIFIED",
+   "actor": "verifier"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "PENDING",
+   "to_state": "READY",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "READY",
+   "to_state": "CLAIMED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "CLAIMED",
+   "to_state": "DISPATCHED",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:36+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "DISPATCHED",
+   "to_state": "RUNNING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:44+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "RUNNING",
+   "to_state": "VERIFYING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:44+00:00",
+   "task_id": "C",
+   "kind": "transition",
+   "from_state": "VERIFYING",
+   "to_state": "VERIFIED",
+   "actor": "verifier"
+  },
+  {
+   "at": "2026-12-20T23:11:44+00:00",
+   "task_id": null,
+   "kind": "transition",
+   "from_state": "RUNNING",
+   "to_state": "RECONCILING",
+   "actor": "runner"
+  },
+  {
+   "at": "2026-12-20T23:11:44+00:00",
+   "task_id": null,
+   "kind": "reconciliation",
+   "from_state": null,
+   "to_state": "COMPLETED",
+   "actor": "runner"
+  }
+ ],
+ "receipts_raw": [
+  {
+   "kind": "final_report",
+   "idempotency_key": "698bb80f-40a9-41c0-a6d0-3e42225364f9:final",
+   "status": "delivered",
+   "attempts": 1
+  }
+ ],
+ "report_sha256": "ef8d8b8dcef79bb3cb3a42b2c32bf2763c6bd60c9257e57a61ee75af42c8c741",
+ "report_covers": [
+  "A",
+  "B",
+  "C"
+ ],
+ "provider_model": "hrt/deepseek-v4.1-flash-1214",
+ "note": "Runner process 1 was bounded after A VERIFIED; a NEW process resumed and completed B and C. Real OMP workers, deterministic acceptance policy."
+}
