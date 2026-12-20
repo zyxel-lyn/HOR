@@ -135,6 +135,26 @@ BEFORE INSERT ON runs FOR EACH ROW
 WHEN (SELECT mission_id FROM tasks WHERE task_id = NEW.task_id) <> NEW.mission_id
 BEGIN SELECT RAISE(ABORT, 'run mission_id does not match task mission_id'); END;
 
+CREATE TRIGGER IF NOT EXISTS trg_evidence_run_identity_ins
+BEFORE INSERT ON evidence FOR EACH ROW
+WHEN NEW.run_id IS NOT NULL AND (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'evidence run_id belongs to another task'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_evidence_run_identity_upd
+BEFORE UPDATE ON evidence FOR EACH ROW
+WHEN NEW.run_id IS NOT NULL AND (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'evidence run_id belongs to another task'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_verification_run_identity_ins
+BEFORE INSERT ON verifications FOR EACH ROW
+WHEN NEW.run_id IS NOT NULL AND (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'verification run_id belongs to another task'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_resource_lock_run_identity
+BEFORE INSERT ON resource_locks FOR EACH ROW
+WHEN (SELECT task_id FROM runs WHERE run_id = NEW.run_id) <> NEW.task_id
+BEGIN SELECT RAISE(ABORT, 'resource lock run_id belongs to another task'); END;
+
 CREATE TRIGGER IF NOT EXISTS trg_evidence_mission_consistency
 BEFORE INSERT ON evidence FOR EACH ROW
 WHEN (SELECT mission_id FROM tasks WHERE task_id = NEW.task_id) <> NEW.mission_id

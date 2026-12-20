@@ -31,6 +31,13 @@ SCHEMA_VERSION = 3
 DEFAULT_LEASE_SECONDS = 30 * 60
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
+# Worker identities: a worker cannot verify its own output (HOR-022).
+WORKER_IDENTITIES = {"omp", "rea", "hermes"}
+EXITED = "EXITED"
+# Task states from which no further automatic work can happen.
+TERMINAL_TASK_STATES = {TaskState.VERIFIED, TaskState.PARTIAL, TaskState.BLOCKED,
+                        TaskState.NOT_APPLICABLE, TaskState.CANCELLED}
+
 # Run lifecycle statuses in which a run still owns its lease.
 ACTIVE_RUN_STATUSES = ("DISPATCHED", "RUNNING")
 
@@ -156,6 +163,15 @@ class MissionStore:
     # ------------------------------------------------------------- mission
     def create_mission(self, name: str, workspace: str,
                        deadline_at: str | None = None, max_tasks: int | None = None) -> str:
+        """Create a mission (HOR-013).
+
+        ``max_tasks`` is an INVOCATION-SCOPED budget: the maximum number of
+        tasks one bounded runner invocation may process. ``None`` means
+        unlimited; ``0`` means no work may be claimed at all. Negative values
+        are rejected.
+        """
+        if max_tasks is not None and max_tasks < 0:
+            raise ValueError(f"max_tasks tidak boleh negatif: {max_tasks}")
         mid = str(uuid.uuid4())
         with self.immediate():
             self._con.execute(
@@ -257,8 +273,8 @@ class MissionStore:
         here: that needs a real active run with recorded worker identity, so it
         goes through claim/record_identity/finish_run/verify_and_attach.
 
-        BLOCKED -> READY re-arms a task only with an explicit owner resolution:
-        ``actor`` must be an owner and ``reason`` must say why.
+        BLOCKED -> PENDING/READY re-arms a task only with an explicit owner
+        resolution: ``actor`` must be an owner and ``reason`` must say why.
         """
         with self.immediate():
             row = self.get_task(task_id)
@@ -267,7 +283,7 @@ class MissionStore:
                 raise StoreError(
                     f"transisi {cur.value} -> {new.value} hanya lewat API terjaga "
                     "(claim/record_identity/finish_run/verify_and_attach)")
-            if cur is TaskState.BLOCKED and new is TaskState.READY:
+            if cur is TaskState.BLOCKED and new in (TaskState.PENDING, TaskState.READY):
                 if actor not in OWNER_ACTORS:
                     raise StoreError(f"resolusi BLOCKED butuh owner, bukan {actor!r}")
                 if not reason or not reason.strip():
@@ -316,6 +332,12 @@ class MissionStore:
                 raise StoreError(f"mission tidak RUNNING: {m['status']}")
             if m["deadline_at"] and _parse_ts(m["deadline_at"]) <= datetime.now(timezone.utc):
                 raise StoreError(f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
+            # HOR-013: max_tasks is an invocation-scoped budget. NULL = unlimited,
+            # 0 = no work at all; every attempt (retries included) counts.
+            if m["max_tasks"] is not None and (
+                    m["max_tasks"] == 0 or m["tasks_done"] >= m["max_tasks"]):
+                raise StoreError(
+                    f"anggaran mission habis: {m['tasks_done']}/{m['max_tasks']} task diproses")
             if t["attempts"] >= t["max_attempts"]:
                 raise StoreError(
                     f"task {task_id}: percobaan habis ({t['attempts']}/{t['max_attempts']})")
@@ -356,6 +378,9 @@ class MissionStore:
                 self._set_task(task_id, TaskState.READY, "runner", "deps terpenuhi")
             self._set_task(task_id, TaskState.CLAIMED, "runner", f"claim attempt {attempt}")
             self._con.execute("UPDATE tasks SET attempts=? WHERE task_id=?", (attempt, task_id))
+            self._con.execute(
+                "UPDATE missions SET tasks_done=tasks_done+1, updated_at=? WHERE mission_id=?",
+                (utcnow(), t["mission_id"]))
             return Claim(task_id=task_id, run_id=run_id, fencing_token=token,
                          attempt=attempt, mission_id=t["mission_id"])
 
@@ -409,6 +434,10 @@ class MissionStore:
             run = self._assert_active_token(task_id, run_id, token)
             if run["worker_pid"] is not None:
                 raise StoreError(f"identitas run {run_id} sudah tercatat")
+            if run["dispatch_attempted_at"] is None:
+                # HOR-018: identity only after a durable dispatch marker.
+                raise StoreError(
+                    f"run {run_id}: dispatch marker belum tercatat; identitas tidak boleh disimpan")
             identity = WorkerIdentity(pid, created_epoch_ms, run_id, token)
             guard_task_running(identity)
             self._con.execute(
@@ -494,6 +523,10 @@ class MissionStore:
                 self._set_task(task_id, TaskState.VERIFYING, "runner",
                                "worker sukses: menunggu verifikasi")
                 return TaskState.VERIFYING.value
+            # Not a success: enter VERIFYING first (the only legal step from
+            # RUNNING), then decide. No intermediate state is invented.
+            self._set_task(task_id, TaskState.VERIFYING, "runner",
+                           f"worker selesai: outcome={outcome.value}")
             if may_retry(outcome, RetryPolicy(t["retry_policy"])) and \
                     t["attempts"] < t["max_attempts"]:
                 self._set_task(task_id, TaskState.FAILED, "runner",
@@ -519,8 +552,15 @@ class MissionStore:
         artifact_path = verification.get("artifact_path")
         artifact_sha256 = verification.get("artifact_sha256")
         verifier = verification.get("verifier")
-        if not verifier:
+        # HOR-022: typed flags only. "false" is a truthy non-empty string.
+        for label, value in (("machine_ok", machine_ok), ("semantic_ok", semantic_ok)):
+            if not isinstance(value, bool):
+                raise StoreError(f"{label} harus boolean, bukan {type(value).__name__}: {value!r}")
+        if not verifier or not isinstance(verifier, str):
             raise StoreError("verifikasi butuh nama verifier independen")
+        if verifier.lower() in WORKER_IDENTITIES:
+            # A worker cannot attest its own output (HOR-022).
+            raise StoreError(f"verifier '{verifier}' adalah identitas worker: self-attestation ditolak")
         with self.immediate():
             r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if r is None:
@@ -540,8 +580,9 @@ class MissionStore:
                 raise StoreError(str(e)) from e
             if run["fencing_token"] != current:
                 raise StoreError(f"run {run_id} bukan run aktif")
-            if run["status"] not in ("EXITED",) + ACTIVE_RUN_STATUSES:
-                raise StoreError(f"run {run_id} belum selesai: status {run['status']}")
+            if run["status"] != EXITED:
+                # HOR-022: verification is about a finished attempt.
+                raise StoreError(f"run {run_id} belum EXITED: status {run['status']}")
             t = self.get_task(task_id)
             if TaskState(t["status"]) is not TaskState.VERIFYING:
                 raise StoreError(f"task {task_id} bukan VERIFYING: {t['status']}")
@@ -553,13 +594,13 @@ class MissionStore:
             actual = hashlib.sha256(p.read_bytes()).hexdigest()
             if actual != artifact_sha256:
                 raise StoreError(f"sha256 artefak tidak cocok: {actual} != {artifact_sha256}")
-            if not machine_ok or not semantic_ok:
+            if not (machine_ok and semantic_ok):
                 # A failed independent check is recorded, but never VERIFIED.
                 vid = str(uuid.uuid4())
                 self._con.execute(
                     "INSERT INTO verifications VALUES (?,?,?,?,?,?,?,?)",
-                    (vid, task_id, run_id, artifact_sha256, int(bool(machine_ok)),
-                     int(bool(semantic_ok)), verifier, utcnow()))
+                    (vid, task_id, run_id, artifact_sha256, 0 if machine_ok is False else 1,
+                     0 if semantic_ok is False else 1, verifier, utcnow()))
                 self._set_task(task_id, TaskState.FAILED, "verifier",
                                "verifikasi mesin/semantik gagal", finished_at=utcnow())
                 return TaskState.FAILED.value
@@ -651,6 +692,16 @@ class MissionStore:
                 self._event("transition", actor, mission_id=mission_id, frm=cur,
                             to=MissionState.RECONCILING, detail="reconciliation diminta")
             required = {row["task_id"]: TaskState(row["status"]) for row in self.tasks(mission_id)}
+            # HOR-023: a mission with tasks still able to progress is resumable,
+            # not failed. Only terminal-but-unsuccessful tasks justify FAILED.
+            resumable = [tid for tid, st in required.items() if st not in TERMINAL_TASK_STATES]
+            if resumable:
+                self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
+                                  (MissionState.RUNNING.value, utcnow(), mission_id))
+                self._event("reconciliation", actor, mission_id=mission_id,
+                            to=MissionState.RUNNING,
+                            detail="belum final: " + ",".join(resumable))
+                return "INCOMPLETE", resumable
             ok, pending = mission_may_complete(required)
             final = MissionState.COMPLETED if ok else MissionState.FAILED
             self._con.execute("UPDATE missions SET status=?, updated_at=?, reconciled_at=?, "

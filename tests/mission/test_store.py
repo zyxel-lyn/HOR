@@ -105,13 +105,14 @@ class ClaimTests(StoreBase):
         self.add("A")
         self.add("B", deps=["A"])
         c = self.store.claim("A")
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
         sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         self.store.finish_run(c.run_id, c.fencing_token,
                               RunFacts(0, True, "stop", answer="ok"))
         self.assertEqual(self.store.get_task("A")["status"], "VERIFYING")
         self.store.verify_and_attach("A", c.run_id, c.fencing_token,
-                                     {"machine_ok": 1, "semantic_ok": 1, "verifier": "rev",
+                                     {"machine_ok": True, "semantic_ok": True, "verifier": "rev",
                                       "artifact_path": __file__, "artifact_sha256": sha})
         self.assertEqual(self.store.get_task("A")["status"], "VERIFIED")
         self.assertEqual(self.store.claim("B").task_id, "B")
@@ -197,6 +198,7 @@ class IdentityAndFencingTests(StoreBase):
     def test_record_identity_sets_running(self):
         self.add("A")
         c = self.store.claim("A")
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 4321, 1797696267459)
         self.assertEqual(self.store.get_task("A")["status"], "RUNNING")
         r = self.store._con.execute("SELECT worker_pid, worker_created_epoch_ms FROM runs WHERE run_id=?",
@@ -230,6 +232,7 @@ class FinishTests(StoreBase):
         """Claim, record a real worker identity, then finish the run."""
         self.add("A")
         c = self.store.claim("A")
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
         return self.store.finish_run(c.run_id, c.fencing_token, facts, **kw)
 
@@ -320,11 +323,13 @@ class DeliveryAndReconciliationTests(StoreBase):
             self.store.mark_receipt(self.mid, "final_report", "k", "sent-ish")
 
     def test_reconciliation_fails_with_pending_tasks(self):
+        """HOR-023: task yang masih PENDING membuat mission resumable, bukan FAILED."""
         self.add("A")
         self.add("B")
         verdict, pending = self.store.reconcile(self.mid)
-        self.assertEqual(verdict, "FAILED")
+        self.assertEqual(verdict, "INCOMPLETE")
         self.assertEqual(sorted(pending), ["A", "B"])
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RUNNING")
 
     def test_reconciliation_completes_when_all_verified(self):
         """Reconciliation passes only on a real VERIFIED task (WP-03R).
@@ -334,12 +339,13 @@ class DeliveryAndReconciliationTests(StoreBase):
         """
         self.add("A")
         c = self.store.claim("A")
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
         sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         self.store.finish_run(c.run_id, c.fencing_token,
                               RunFacts(0, True, "stop", answer="ok"))
         self.store.verify_and_attach("A", c.run_id, c.fencing_token,
-                                     {"machine_ok": 1, "semantic_ok": 1, "verifier": "rev",
+                                     {"machine_ok": True, "semantic_ok": True, "verifier": "rev",
                                       "artifact_path": __file__, "artifact_sha256": sha})
         verdict, pending = self.store.reconcile(self.mid)
         self.assertEqual(verdict, "COMPLETED")

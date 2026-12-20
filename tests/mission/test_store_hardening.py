@@ -63,6 +63,7 @@ class AGuardedStoreApi(Base):
         with self.assertRaises(StoreError):
             self.store.task_to("A", TaskState.RUNNING, "runner", "lompat")
         self.assertNotEqual(self.store.get_task("A")["status"], "RUNNING")
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 4321, 1797696267459)
         self.assertEqual(self.store.get_task("A")["status"], "RUNNING")
 
@@ -137,7 +138,7 @@ class BNoFalseVerified(Base):
                               RunFacts(0, True, "stop", answer="ok"))
         status = self.store.verify_and_attach(
             "A", c.run_id, c.fencing_token,
-            {"machine_ok": 1, "semantic_ok": 0, "verifier": "rev",
+            {"machine_ok": True, "semantic_ok": False, "verifier": "rev",
              "artifact_path": __file__, "artifact_sha256": sha_of(__file__)})
         self.assertEqual(status, "FAILED")
         self.assertNotEqual(self.store.get_task("A")["status"], "VERIFIED")
@@ -151,7 +152,7 @@ class BNoFalseVerified(Base):
         sha = sha_of(__file__)
         status = self.store.verify_and_attach(
             "A", c.run_id, c.fencing_token,
-            {"machine_ok": 1, "semantic_ok": 1, "verifier": "rev",
+            {"machine_ok": True, "semantic_ok": True, "verifier": "rev",
              "artifact_path": __file__, "artifact_sha256": sha})
         self.assertEqual(status, "VERIFIED")
         v = self.store._con.execute("SELECT verifier, artifact_sha256 FROM verifications").fetchone()
@@ -270,11 +271,13 @@ class EMissionReconciliation(Base):
             self.assertEqual(self.store.get_mission(self.mid)["status"], terminal.value)
 
     def test_reconcile_twice_keeps_first_verdict(self):
+        """HOR-023: a resumable mission stays INCOMPLETE on every reconcile call."""
         self.add("A")
         first, _ = self.store.reconcile(self.mid)
         second, _ = self.store.reconcile(self.mid)
-        self.assertEqual(first, "FAILED")
-        self.assertEqual(second, "FAILED")
+        self.assertEqual(first, "INCOMPLETE")
+        self.assertEqual(second, "INCOMPLETE")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RUNNING")
 
     def test_terminal_mission_rejects_transition(self):
         self.store.mission_to(self.mid, MissionState.STOPPED, "owner")
@@ -350,7 +353,11 @@ class GDispatchMarker(Base):
         self.assertIn("tidak dapat diverifikasi", detail)
 
     def test_marker_required_before_identity_is_evidenced(self):
+        """HOR-018: identity is refused until the dispatch marker is committed."""
         c = self.claimed()
+        with self.assertRaises(StoreError):
+            self.store.record_identity(c.run_id, c.fencing_token, 5, 6)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 5, 6)
         self.assertEqual(self.store.get_task("A")["status"], "RUNNING")
 

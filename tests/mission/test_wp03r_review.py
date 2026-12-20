@@ -61,6 +61,7 @@ class Hor010FalseVerified(Base):
         """A real artifact on disk is required for VERIFIED."""
         self.store.add_task(self.mid, "A", "A", "inst")
         c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self.store.record_identity(c.run_id, c.fencing_token, 1, 1)
         facts = RunFacts(0, True, "stop", answer="ok", outcome=Outcome.SUCCESS)
         self.store.finish_run(c.run_id, c.fencing_token, facts)
