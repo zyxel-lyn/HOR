@@ -39,9 +39,10 @@ class SelectionTests(unittest.TestCase):
         tasks = [tv("B", TaskState.PENDING, deps=["A"], pos=0), tv("A", TaskState.PARTIAL, pos=1)]
         self.assertIsNone(select_next(tasks).chosen)
 
-    def test_not_applicable_satisfies_dependency(self):
+    def test_not_applicable_does_not_satisfy_dependency(self):
+        """HOR-005: NOT_APPLICABLE is not a silent substitute for VERIFIED."""
         tasks = [tv("B", TaskState.PENDING, deps=["A"], pos=0), tv("A", TaskState.NOT_APPLICABLE, pos=1)]
-        self.assertEqual(chosen_id(tasks), "B")
+        self.assertIsNone(select_next(tasks).chosen)
 
     def test_missing_dependency_blocks(self):
         tasks = [tv("B", TaskState.PENDING, deps=["GHOST"], pos=0)]

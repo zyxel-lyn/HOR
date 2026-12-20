@@ -1,12 +1,18 @@
 """State machines for the HOR v0.2 mission engine.
 
-Pure, side-effect free. The runner records every transition via ``check``
-before writing it to the SQLite ``events`` table.
+Pure, side-effect free. Three layers:
 
-WP-02 deliverable: design only (no runtime wiring yet).
+1. ``MISSION_ALLOWED`` / ``TASK_ALLOWED`` / ``RUN_ALLOWED``: the *legal*
+   transition tables (what shape of state change is conceivable).
+2. ``guard_*`` functions: the *guards* a persistent store MUST evaluate
+   before it persists the new state. A transition that is legal can still be
+   refused (HOR-001).
+
+WP-02R: guards are part of the contract, not an implementation detail.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import cast
 
@@ -18,6 +24,7 @@ class MissionState(str, Enum):
     BLOCKED = "BLOCKED"
     RECONCILING = "RECONCILING"
     COMPLETED = "COMPLETED"
+    COMPLETED_WITH_LIMITATIONS = "COMPLETED_WITH_LIMITATIONS"
     FAILED = "FAILED"
     STOPPED = "STOPPED"
 
@@ -26,6 +33,7 @@ class TaskState(str, Enum):
     PENDING = "PENDING"
     READY = "READY"
     CLAIMED = "CLAIMED"
+    DISPATCHED = "DISPATCHED"
     RUNNING = "RUNNING"
     VERIFYING = "VERIFYING"
     VERIFIED = "VERIFIED"
@@ -33,6 +41,7 @@ class TaskState(str, Enum):
     BLOCKED = "BLOCKED"
     NOT_APPLICABLE = "NOT_APPLICABLE"
     FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 class RunState(str, Enum):
@@ -51,21 +60,27 @@ MISSION_ALLOWED: dict[MissionState, set[MissionState]] = {
                            MissionState.STOPPED},
     MissionState.PAUSED: {MissionState.RUNNING, MissionState.STOPPED},
     MissionState.BLOCKED: {MissionState.RUNNING, MissionState.STOPPED},
-    MissionState.RECONCILING: {MissionState.COMPLETED, MissionState.FAILED},
+    MissionState.RECONCILING: {MissionState.COMPLETED,
+                               MissionState.COMPLETED_WITH_LIMITATIONS,
+                               MissionState.FAILED},
     MissionState.COMPLETED: set(),
+    MissionState.COMPLETED_WITH_LIMITATIONS: set(),
     MissionState.FAILED: set(),
     MissionState.STOPPED: set(),
 }
 
+# HOR-001 + dispatch/completion/cancellation states (WP-02R).
 TASK_ALLOWED: dict[TaskState, set[TaskState]] = {
     TaskState.PENDING: {TaskState.READY, TaskState.NOT_APPLICABLE},
     TaskState.READY: {TaskState.CLAIMED, TaskState.BLOCKED},
-    TaskState.CLAIMED: {TaskState.RUNNING, TaskState.READY},
-    TaskState.RUNNING: {TaskState.VERIFYING, TaskState.BLOCKED},
+    TaskState.CLAIMED: {TaskState.DISPATCHED, TaskState.READY, TaskState.BLOCKED},
+    TaskState.DISPATCHED: {TaskState.RUNNING, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.RUNNING: {TaskState.VERIFYING, TaskState.BLOCKED, TaskState.CANCELLED},
     TaskState.VERIFYING: {TaskState.VERIFIED, TaskState.PARTIAL,
                           TaskState.FAILED, TaskState.BLOCKED},
     TaskState.FAILED: {TaskState.READY, TaskState.BLOCKED},
     TaskState.BLOCKED: {TaskState.READY},
+    TaskState.CANCELLED: {TaskState.BLOCKED},
     TaskState.VERIFIED: set(),
     TaskState.PARTIAL: set(),
     TaskState.NOT_APPLICABLE: set(),
@@ -81,21 +96,20 @@ RUN_ALLOWED: dict[RunState, set[RunState]] = {
     RunState.ORPHANED: set(),
 }
 
-TASK_SUCCESS = {TaskState.VERIFIED, TaskState.NOT_APPLICABLE}
+TASK_SUCCESS = {TaskState.VERIFIED}
 TASK_TERMINAL = {TaskState.VERIFIED, TaskState.PARTIAL, TaskState.BLOCKED,
-                 TaskState.NOT_APPLICABLE}
+                 TaskState.NOT_APPLICABLE, TaskState.CANCELLED}
 
 
 class TransitionError(ValueError):
     """Raised when a transition is not allowed."""
 
 
-def _check(table: dict, frm: Enum, to: Enum, entity: str) -> Enum:
-    """Return ``to`` if the transition is allowed, else raise TransitionError.
+class GuardError(ValueError):
+    """Raised when a legal transition fails its guard (state not persisted)."""
 
-    Callers narrow the Enum result back to their concrete state type with
-    ``cast``; the runtime value is always the member they passed in.
-    """
+
+def _check(table: dict, frm: Enum, to: Enum, entity: str) -> Enum:
     allowed = table.get(frm)
     if allowed is None:
         raise TransitionError(f"{entity}: state tidak dikenal: {frm}")
@@ -116,7 +130,49 @@ def run(frm: RunState, to: RunState) -> RunState:
     return cast(RunState, _check(RUN_ALLOWED, frm, to, "run"))
 
 
+# ---------------------------------------------------------------- guards
+@dataclass(frozen=True)
+class WorkerIdentity:
+    """Identity of the worker process, never the caller."""
+
+    pid: int | None = None
+    created_epoch_ms: int | None = None
+    run_id: str | None = None
+    fencing_token: int | None = None
+
+    def complete(self) -> bool:
+        return bool(self.pid) and bool(self.created_epoch_ms) and bool(self.run_id)
+
+
+def guard_task_running(identity: WorkerIdentity | None) -> None:
+    """HOR-001: a task may be stored as RUNNING only with a real worker identity."""
+    if identity is None or not identity.complete():
+        raise GuardError("RUNNING ditolak: identitas worker (pid, creation time, run_id) belum lengkap")
+
+
+def guard_worker_mutation(active_token: int | None, presented_token: int | None) -> None:
+    """HOR-004: every worker mutation must present the CURRENT token, not an old one."""
+    if active_token is None:
+        raise GuardError("mutasi ditolak: tidak ada lease aktif")
+    if presented_token is None or presented_token != active_token:
+        raise GuardError(f"mutasi ditolak: token {presented_token} bukan token aktif {active_token}")
+
+
+def guard_verified(verification_record_id: str | None, artifact_sha256: str | None) -> None:
+    """VERIFIED requires a persisted verification record bound to an artifact hash."""
+    if not verification_record_id or not artifact_sha256:
+        raise GuardError("VERIFIED ditolak: tidak ada verification record atau artefak ber-hash")
+
+
+def guard_not_applicable(adjudication: str | None, adjudicated_by: str | None) -> None:
+    """NOT_APPLICABLE needs a lawful adjudication, not a silent default."""
+    if not adjudication or adjudicated_by not in ("owner", "planner", "reviewer"):
+        raise GuardError("NOT_APPLICABLE ditolak: butuh adjudication sah (alasan + adjudikator)")
+
+
 def mission_may_complete(required: dict[str, TaskState]) -> tuple[bool, list[str]]:
-    """A mission completes only when every required task is a success state."""
+    """Completion needs a non-empty manifest, every required task VERIFIED."""
+    if not required:
+        return False, ["manifest kosong: keputusan eksplisit diperlukan"]
     pending = [tid for tid, st in required.items() if st not in TASK_SUCCESS]
     return (not pending, pending)

@@ -1,8 +1,7 @@
-"""Schema invariant tests (HOR v0.2 WP-02).
+"""Schema invariant tests against the REAL schema file (HOR v0.2).
 
-Applies the real schema file to an in-memory SQLite database and proves the
-database itself rejects the states the design forbids. This is schema-level
-proof, not runtime proof.
+Schema-level proof only: SQLite enforces these, which is stronger than Python
+validation but still not runtime proof of the runner.
 """
 import sqlite3
 import sys
@@ -12,13 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = ROOT / "docs" / "architecture" / "schema-v0.2.sql"
 
-LEASE = ("INSERT INTO leases (task_id,run_id,owner_pid,fencing_token,"
-         "acquired_at,heartbeat_at,expires_at) VALUES (?,?,?,?,?,?,?)")
+LEASE = ("INSERT INTO leases (task_id,run_id,owner_pid,owner_created_epoch_ms,"
+         "fencing_token,acquired_at,heartbeat_at,expires_at) VALUES (?,?,?,?,?,?,?,?)")
 RECEIPT = ("INSERT INTO delivery_receipts (receipt_id,mission_id,kind,"
            "idempotency_key,status,attempts,created_at) VALUES (?,?,?,?,?,?,?)")
 
 
-class SchemaTests(unittest.TestCase):
+class SchemaBase(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.execute("PRAGMA foreign_keys = ON")
@@ -28,50 +27,145 @@ class SchemaTests(unittest.TestCase):
                   "VALUES ('m1','t','D:/w','RUNNING','now','now')")
         c.execute("INSERT INTO tasks (task_id,mission_id,title,instruction,status,created_at,updated_at) "
                   "VALUES ('t1','m1','T','go','READY','now','now')")
+        c.execute("INSERT INTO fencing_counters VALUES ('t1', 7, 'now')")
         c.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
-                  "fencing_token,status,started_at) VALUES ('r1','t1','m1',1,'omp',7,'RUNNING','now')")
+                  "fencing_token,status,started_at) VALUES ('r1','t1','m1',1,'omp',7,'DISPATCHED','now')")
 
     def tearDown(self):
         self.con.close()
 
-    def test_stale_fencing_token_is_rejected(self):
-        """A lease whose token disagrees with its run cannot exist."""
+
+class FencingTests(SchemaBase):
+    def test_token_above_counter_rejected(self):
+        """HOR-004: a token must come from the counter, not be a free number."""
+        self.con.execute("INSERT INTO tasks (task_id,mission_id,title,instruction,status,created_at,updated_at) "
+                         "VALUES ('t2','m1','T2','go','READY','now','now')")
+        self.con.execute("INSERT INTO fencing_counters VALUES ('t2', 0, 'now')")
+        self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
+                         "fencing_token,status,started_at) VALUES ('r2','t2','m1',1,'omp',6,'DISPATCHED','now')")
         with self.assertRaises(sqlite3.IntegrityError) as ctx:
-            self.con.execute(LEASE, ("t1", "r1", 100, 6, "now", "now", "now"))
-        self.assertIn("fencing token", str(ctx.exception))
+            self.con.execute(LEASE, ("t2", "r2", 100, 1000, 6, "now", "now", "now"))
+        self.assertIn("not the current token", str(ctx.exception))
 
-    def test_matching_fencing_token_is_accepted(self):
-        self.con.execute(LEASE, ("t1", "r1", 100, 7, "now", "now", "now"))
-        n = self.con.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
-        self.assertEqual(n, 1)
-
-    def test_second_lease_on_same_task_is_rejected(self):
-        self.con.execute(LEASE, ("t1", "r1", 100, 7, "now", "now", "now"))
+    def test_token_without_counter_rejected(self):
+        """No counter row at all: a lease cannot invent a token."""
+        self.con.execute("INSERT INTO tasks (task_id,mission_id,title,instruction,status,created_at,updated_at) "
+                         "VALUES ('t3','m1','T3','go','READY','now','now')")
+        self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
+                         "fencing_token,status,started_at) VALUES ('r3','t3','m1',1,'omp',1,'DISPATCHED','now')")
         with self.assertRaises(sqlite3.IntegrityError):
-            self.con.execute(LEASE, ("t1", "r1", 100, 7, "now", "now", "now"))
+            self.con.execute(LEASE, ("t3", "r3", 100, 1000, 1, "now", "now", "now"))
 
-    def test_duplicate_delivery_receipt_is_rejected(self):
-        """Idempotent delivery: the same key is delivered once."""
+    def test_run_mismatch_alone_is_rejected(self):
+        """Counter matches the lease, but the run carries a different token."""
+        self.con.execute("INSERT INTO tasks (task_id,mission_id,title,instruction,status,created_at,updated_at) "
+                         "VALUES ('t4','m1','T4','go','READY','now','now')")
+        self.con.execute("INSERT INTO fencing_counters VALUES ('t4', 9, 'now')")
+        self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
+                         "fencing_token,status,started_at) VALUES ('r4','t4','m1',1,'omp',9,'DISPATCHED','now')")
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.con.execute(LEASE, ("t4", "r4", 100, 1000, 8, "now", "now", "now"))
+        self.assertIn("not the current token", str(ctx.exception))
+
+    def test_old_run_token_rejected_after_newer_claim(self):
+        """HOR-004: after the counter advances, an old run's matching token is stale."""
+        self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
+                         "fencing_token,status,started_at) VALUES ('r0','t1','m1',0,'omp',5,'EXITED','now')")
+        self.con.execute("UPDATE fencing_counters SET last_token=8 WHERE task_id='t1'")
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.con.execute(LEASE, ("t1", "r0", 100, 1000, 5, "now", "now", "now"))
+        self.assertIn("not the current token", str(ctx.exception))
+
+    def test_current_token_accepted(self):
+        self.con.execute(LEASE, ("t1", "r1", 100, 1000, 7, "now", "now", "now"))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 1)
+
+    def test_token_cannot_go_backwards(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("UPDATE fencing_counters SET last_token=6 WHERE task_id='t1'")
+
+    def test_second_lease_rejected(self):
+        self.con.execute(LEASE, ("t1", "r1", 100, 1000, 7, "now", "now", "now"))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute(LEASE, ("t1", "r1", 100, 1000, 7, "now", "now", "now"))
+
+
+class IdentityTests(SchemaBase):
+    def test_running_requires_worker_identity(self):
+        """HOR-001 enforced by the database, not only by Python."""
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.con.execute("UPDATE runs SET status='RUNNING' WHERE run_id='r1'")
+        self.assertIn("identity", str(ctx.exception))
+
+    def test_running_allowed_with_identity(self):
+        self.con.execute("UPDATE runs SET status='RUNNING', worker_pid=100, "
+                         "worker_created_epoch_ms=1797696267459 WHERE run_id='r1'")
+        self.assertEqual(self.con.execute("SELECT status FROM runs").fetchone()[0], "RUNNING")
+
+
+class VerificationTests(SchemaBase):
+    def test_verified_requires_record(self):
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.con.execute("UPDATE tasks SET status='VERIFIED' WHERE task_id='t1'")
+        self.assertIn("verification", str(ctx.exception))
+
+    def test_verified_requires_passing_record(self):
+        self.con.execute("INSERT INTO verifications VALUES ('v-bad','t1',NULL,'sha',1,0,'x','now')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("UPDATE tasks SET status='VERIFIED', verification_id='v-bad', "
+                             "artifact_sha256='sha' WHERE task_id='t1'")
+
+    def test_verified_with_valid_record(self):
+        self.con.execute("INSERT INTO verifications VALUES ('v1','t1',NULL,'sha',1,1,'x','now')")
+        self.con.execute("UPDATE tasks SET status='VERIFIED', verification_id='v1', "
+                         "artifact_sha256='sha' WHERE task_id='t1'")
+        self.assertEqual(self.con.execute("SELECT status FROM tasks").fetchone()[0], "VERIFIED")
+
+    def test_not_applicable_requires_adjudication(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("UPDATE tasks SET status='NOT_APPLICABLE' WHERE task_id='t1'")
+        self.con.execute("UPDATE tasks SET status='NOT_APPLICABLE', adjudication='tidak relevan', "
+                         "adjudicated_by='planner' WHERE task_id='t1'")
+        self.assertEqual(self.con.execute("SELECT status FROM tasks").fetchone()[0], "NOT_APPLICABLE")
+
+
+class CrossEntityTests(SchemaBase):
+    def test_run_mission_must_match_task(self):
+        self.con.execute("INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at) "
+                         "VALUES ('m2','x','D:/x','RUNNING','now','now')")
+        with self.assertRaises(sqlite3.IntegrityError) as ctx:
+            self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
+                             "fencing_token,status,started_at) VALUES ('r9','t1','m2',9,'omp',1,'DISPATCHED','now')")
+        self.assertIn("does not match", str(ctx.exception))
+
+    def test_evidence_mission_must_match_task(self):
+        self.con.execute("INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at) "
+                         "VALUES ('m2','x','D:/x','RUNNING','now','now')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("INSERT INTO evidence (evidence_id,task_id,mission_id,kind,source,created_at) "
+                             "VALUES ('e1','t1','m2','artifact','omp','now')")
+
+    def test_duplicate_task_id_rejected(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.con.execute("INSERT INTO tasks (task_id,mission_id,title,instruction,status,created_at,updated_at) "
+                             "VALUES ('t1','m1','dup','go','READY','now','now')")
+
+
+class DeliveryTests(SchemaBase):
+    def test_duplicate_receipt_rejected(self):
         self.con.execute(RECEIPT, ("d1", "m1", "final_report", "m1:final", "delivered", 1, "now"))
         with self.assertRaises(sqlite3.IntegrityError):
             self.con.execute(RECEIPT, ("d2", "m1", "final_report", "m1:final", "delivered", 1, "now"))
 
-    def test_different_receipt_keys_are_allowed(self):
+    def test_distinct_keys_allowed(self):
         self.con.execute(RECEIPT, ("d1", "m1", "final_report", "m1:final", "delivered", 1, "now"))
-        self.con.execute(RECEIPT, ("d2", "m1", "task_result", "t1:1:VERIFIED", "delivered", 1, "now"))
+        self.con.execute(RECEIPT, ("d2", "m1", "task_result", "t1:1", "delivered", 1, "now"))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM delivery_receipts").fetchone()[0], 2)
 
-    def test_run_requires_existing_task(self):
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.con.execute("INSERT INTO runs (run_id,task_id,mission_id,attempt,adapter,"
-                             "fencing_token,status,started_at) "
-                             "VALUES ('r9','ghost','m1',1,'omp',1,'RUNNING','now')")
-
-    def test_run_identity_columns_exist(self):
-        """worker_pid and creation time are the columns that defeat PID reuse."""
-        cols = {r[1] for r in self.con.execute("PRAGMA table_info(runs)")}
-        self.assertIn("worker_pid", cols)
-        self.assertIn("worker_created_epoch_ms", cols)
+    def test_unknown_status_is_representable(self):
+        """HOR-007: delivery outcome can be unknown, not just pending/delivered."""
+        self.con.execute(RECEIPT, ("d3", "m1", "alert", "k3", "unknown", 1, "now"))
+        self.assertEqual(self.con.execute("SELECT status FROM delivery_receipts").fetchone()[0], "unknown")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,8 @@ Legend: `pid` = worker pid recorded in `runs`; `created` = worker creation time.
 | # | Crash window | Store shows | Side effect possible? | Action | Task ends as |
 |---|---|---|---|---|---|
 | 1 | Before claim commit | task READY | no | nothing to recover | READY |
-| 2 | After claim, before worker launch | task CLAIMED, run DISPATCHED, `pid` NULL | no | release lease, mark run LOST | READY |
-| 3 | After process create, before `pid` recorded | run DISPATCHED, `pid` NULL, but a process may exist | **yes** | search for an orphan by creation time; if found, kill it, then BLOCKED | **BLOCKED** |
+| 2 | After claim, before worker launch **and dispatch provably not attempted** | task CLAIMED, run DISPATCHED, `pid` NULL, no dispatch marker | no | release lease, mark run LOST | READY |
+| 3 | After process create, before `pid` recorded (or dispatch attempted, result unknown) | run DISPATCHED, `pid` NULL, **dispatch marker present** | **yes** | do NOT conclude the worker never ran from an empty PID: mark BLOCKED, ask the owner | **BLOCKED** |
 | 4 | After `pid` + `created` recorded, worker running | run RUNNING, `pid` set | in progress | check pid **and** creation time: alive -> adopt/heartbeat; dead -> go to #5 | RUNNING or #5 |
 | 5 | Worker exited, result not committed | run RUNNING, `pid` dead | **yes** | do NOT retry; mark run ORPHANED | **BLOCKED** |
 | 6 | After result commit, before verification | run EXITED, task VERIFYING | yes, already done | verify artifact; if verified -> VERIFIED else PARTIAL | VERIFIED / PARTIAL |
@@ -18,10 +18,24 @@ Legend: `pid` = worker pid recorded in `runs`; `created` = worker creation time.
 | 8 | After VERIFIED, before next task claim | task VERIFIED | no | continue with next task | VERIFIED |
 | 9 | Lease expired, worker alive | run RUNNING, `pid` alive | in progress | **do not reclaim**; wait or extend by owner | RUNNING |
 | 10 | Lease expired, worker dead | run RUNNING, `pid` dead | maybe | same as #5 | **BLOCKED** |
-| 11 | PID reused by another process | `pid` alive but creation time differs | **yes** | treat as dead -> #5 | **BLOCKED** |
+| 11 | PID reused by another process | `pid` alive but creation time differs | **yes** | treat as dead -> #5; never kill on creation time alone, only with proven ownership | **BLOCKED** |
 | 12 | Runner killed while paused | mission PAUSED | no | exit | PAUSED |
 | 13 | Deadline exceeded mid-worker | run RUNNING | yes | kill the worker, mark CANCELLED | **BLOCKED** (never auto-retry) |
 | 14 | Store corrupt / unreadable | n/a | unknown | refuse to run, report | **BLOCKED** |
+
+## Dispatch marker (HOR-008)
+
+An empty PID has two possible meanings, and persisted state alone cannot tell
+them apart. The store therefore records an explicit dispatch marker:
+
+| Marker | Meaning | Recovery |
+|---|---|---|
+| `runs.dispatch_attempted_at IS NULL` | the launch was never attempted | safe: READY |
+| `runs.dispatch_attempted_at IS NOT NULL` | a process may exist | UNKNOWN -> BLOCKED |
+
+The marker is written in the same transaction that creates the run row,
+**before** the process is spawned. A crash after that point is always treated
+as a possible side effect.
 
 ## Liveness rule (replaces a bare PID check)
 
