@@ -1,0 +1,222 @@
+[
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": null,
+  "run_id": null,
+  "kind": "mission_created",
+  "from_state": null,
+  "to_state": "PENDING",
+  "actor": "runner",
+  "detail": "omp-pilot"
+ },
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": null,
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "PENDING",
+  "to_state": "RUNNING",
+  "actor": "runner",
+  "detail": "mulai"
+ },
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "PENDING",
+  "to_state": "READY",
+  "actor": "runner",
+  "detail": "deps terpenuhi"
+ },
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "READY",
+  "to_state": "CLAIMED",
+  "actor": "runner",
+  "detail": "claim attempt 1 runner=6248 created=1797805780754"
+ },
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "CLAIMED",
+  "to_state": "DISPATCHED",
+  "actor": "runner",
+  "detail": "proses dibuat"
+ },
+ {
+  "at": "2026-12-20T22:29:40+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "DISPATCHED",
+  "to_state": "RUNNING",
+  "actor": "runner",
+  "detail": "identitas worker pid=25184"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "RUNNING",
+  "to_state": "VERIFYING",
+  "actor": "runner",
+  "detail": "worker sukses: menunggu verifikasi"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "A",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "VERIFYING",
+  "to_state": "VERIFIED",
+  "actor": "verifier",
+  "detail": "artefak terverifikasi"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "PENDING",
+  "to_state": "READY",
+  "actor": "runner",
+  "detail": "deps terpenuhi"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "READY",
+  "to_state": "CLAIMED",
+  "actor": "runner",
+  "detail": "claim attempt 1 runner=6248 created=1797805780754"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "CLAIMED",
+  "to_state": "DISPATCHED",
+  "actor": "runner",
+  "detail": "proses dibuat"
+ },
+ {
+  "at": "2026-12-20T22:29:53+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "DISPATCHED",
+  "to_state": "RUNNING",
+  "actor": "runner",
+  "detail": "identitas worker pid=27400"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "RUNNING",
+  "to_state": "VERIFYING",
+  "actor": "runner",
+  "detail": "worker sukses: menunggu verifikasi"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "B",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "VERIFYING",
+  "to_state": "VERIFIED",
+  "actor": "verifier",
+  "detail": "artefak terverifikasi"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "PENDING",
+  "to_state": "READY",
+  "actor": "runner",
+  "detail": "deps terpenuhi"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "READY",
+  "to_state": "CLAIMED",
+  "actor": "runner",
+  "detail": "claim attempt 1 runner=6248 created=1797805780754"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "CLAIMED",
+  "to_state": "DISPATCHED",
+  "actor": "runner",
+  "detail": "proses dibuat"
+ },
+ {
+  "at": "2026-12-20T22:30:08+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "DISPATCHED",
+  "to_state": "RUNNING",
+  "actor": "runner",
+  "detail": "identitas worker pid=22676"
+ },
+ {
+  "at": "2026-12-20T22:30:24+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "RUNNING",
+  "to_state": "VERIFYING",
+  "actor": "runner",
+  "detail": "worker sukses: menunggu verifikasi"
+ },
+ {
+  "at": "2026-12-20T22:30:24+00:00",
+  "task_id": "C",
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "VERIFYING",
+  "to_state": "VERIFIED",
+  "actor": "verifier",
+  "detail": "artefak terverifikasi"
+ },
+ {
+  "at": "2026-12-20T22:30:24+00:00",
+  "task_id": null,
+  "run_id": null,
+  "kind": "transition",
+  "from_state": "RUNNING",
+  "to_state": "RECONCILING",
+  "actor": "runner",
+  "detail": "reconciliation diminta"
+ },
+ {
+  "at": "2026-12-20T22:30:24+00:00",
+  "task_id": null,
+  "run_id": null,
+  "kind": "reconciliation",
+  "from_state": null,
+  "to_state": "COMPLETED",
+  "actor": "runner",
+  "detail": "semua requirement VERIFIED"
+ }
+]

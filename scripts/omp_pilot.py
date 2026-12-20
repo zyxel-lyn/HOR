@@ -23,16 +23,25 @@ from hor.mission.runner import MissionRunner  # noqa: E402
 from hor.mission.store import MissionStore  # noqa: E402
 
 
+# Exact expected content: a prefix-only check would accept A:totally-wrong.
+EXPECTED = {"A": "A:alpha", "B": "B:beta-selanjutnya", "C": "C:final"}
+
+
 def fixture_verifier(task_id: str, run_id: str, path: str) -> tuple[bool, bool, str]:
-    """Narrow deterministic check: the artifact exists and follows the format."""
+    """Exact fixture acceptance for this pilot (not the general WP-06 engine).
+
+    machine_ok: the artifact exists and its content is EXACTLY the expected line.
+    semantic_ok: a deterministic stand-in for reviewer adjudication - here the
+    expected content is the whole requirement, so it repeats the exact match and
+    says so, rather than pretending a reviewer looked at it.
+    """
     p = Path(path)
     if not p.is_file():
         return False, False, "artefak tidak ada"
     text = p.read_text(encoding="utf-8", errors="replace").strip()
-    expected_prefix = {"A": "A:", "B": "B:", "C": "C:"}[task_id]
-    # The instruction asks for exactly one line with this prefix; nothing more.
-    ok = text.startswith(expected_prefix) and "\n" not in text
-    return ok, ok, f"format {'sesuai' if ok else 'tidak sesuai'}"
+    expected = EXPECTED[task_id]
+    ok = text == expected
+    return ok, ok, f"harap {expected!r}, dapat {text[:60]!r}"
 
 
 TASKS = {

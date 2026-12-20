@@ -1,0 +1,91 @@
+{
+  "mission_id": "72129ba3-6c3c-44ec-bc20-1e834c98b6d5",
+  "status": "COMPLETED",
+  "processed": 3,
+  "runs": [
+    {
+      "task_id": "A",
+      "run_id": "ff341bce-12e2-477d-b3ed-3ea81db8aa6c",
+      "worker_pid": 25184,
+      "worker_created_epoch_ms": 1797805780956,
+      "exit_code": 0,
+      "timed_out": false,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "B",
+      "run_id": "5992eca0-18b0-46b6-8752-a84b5c176a41",
+      "worker_pid": 27400,
+      "worker_created_epoch_ms": 1797805793801,
+      "exit_code": 0,
+      "timed_out": false,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "C",
+      "run_id": "a003eb26-704d-472a-bf46-0fbcf89a3be9",
+      "worker_pid": 22676,
+      "worker_created_epoch_ms": 1797805808104,
+      "exit_code": 0,
+      "timed_out": false,
+      "outcome": "SUCCESS"
+    }
+  ],
+  "transitions": [
+    {
+      "task": "A",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 0.021
+    },
+    {
+      "task": "A",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 0.032
+    },
+    {
+      "task": "A",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 12.864
+    },
+    {
+      "task": "B",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 12.865
+    },
+    {
+      "task": "B",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 12.874
+    },
+    {
+      "task": "B",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 27.165
+    },
+    {
+      "task": "C",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 27.167
+    },
+    {
+      "task": "C",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 27.181
+    },
+    {
+      "task": "C",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 43.232
+    }
+  ],
+  "generated_by": "hor.mission.runner"
+}

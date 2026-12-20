@@ -1,0 +1,53 @@
+[
+ {
+  "run_id": "ff341bce-12e2-477d-b3ed-3ea81db8aa6c",
+  "task_id": "A",
+  "attempt": 1,
+  "adapter": "omp",
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "worker_pid": 25184,
+  "worker_created_epoch_ms": 1797805780956,
+  "status": "EXITED",
+  "exit_code": 0,
+  "agent_end": 1,
+  "final_stop_reason": "stop",
+  "outcome": "SUCCESS",
+  "dispatch_attempted_at": "2026-12-20T22:29:40+00:00",
+  "started_at": "2026-12-20T22:29:40+00:00",
+  "finished_at": "2026-12-20T22:29:53+00:00"
+ },
+ {
+  "run_id": "5992eca0-18b0-46b6-8752-a84b5c176a41",
+  "task_id": "B",
+  "attempt": 1,
+  "adapter": "omp",
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "worker_pid": 27400,
+  "worker_created_epoch_ms": 1797805793801,
+  "status": "EXITED",
+  "exit_code": 0,
+  "agent_end": 1,
+  "final_stop_reason": "stop",
+  "outcome": "SUCCESS",
+  "dispatch_attempted_at": "2026-12-20T22:29:53+00:00",
+  "started_at": "2026-12-20T22:29:53+00:00",
+  "finished_at": "2026-12-20T22:30:08+00:00"
+ },
+ {
+  "run_id": "a003eb26-704d-472a-bf46-0fbcf89a3be9",
+  "task_id": "C",
+  "attempt": 1,
+  "adapter": "omp",
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "worker_pid": 22676,
+  "worker_created_epoch_ms": 1797805808104,
+  "status": "EXITED",
+  "exit_code": 0,
+  "agent_end": 1,
+  "final_stop_reason": "stop",
+  "outcome": "SUCCESS",
+  "dispatch_attempted_at": "2026-12-20T22:30:08+00:00",
+  "started_at": "2026-12-20T22:30:08+00:00",
+  "finished_at": "2026-12-20T22:30:24+00:00"
+ }
+]

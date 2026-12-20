@@ -1,0 +1,17 @@
+{
+ "A.txt": {
+  "content": "A:alpha",
+  "sha256": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+  "bytes": 8
+ },
+ "B.txt": {
+  "content": "B:beta-selanjutnya",
+  "sha256": "f9bf288d39776b5ce592dae2da3541f549f68bbe4ea360c34706773ce3303d88",
+  "bytes": 19
+ },
+ "C.txt": {
+  "content": "C:final",
+  "sha256": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718",
+  "bytes": 8
+ }
+}
