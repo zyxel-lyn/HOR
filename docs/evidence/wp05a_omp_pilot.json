@@ -1,0 +1,100 @@
+{
+  "mission_id": "4e0df765-8a5e-4efd-90ec-a3feef2c0100",
+  "status": "COMPLETED",
+  "processed": 3,
+  "runs": [
+    {
+      "task_id": "A",
+      "run_id": "f3470015-02d0-4293-90cb-d08ff8769f19",
+      "worker_pid": 3900,
+      "worker_created_epoch_ms": 1797780955819,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "B",
+      "run_id": "171f9f99-1551-4e3d-be19-ffdbc20e451f",
+      "worker_pid": 11608,
+      "worker_created_epoch_ms": 1797780967020,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    },
+    {
+      "task_id": "C",
+      "run_id": "a246db58-6d15-4dc8-9414-9e664d25f5ce",
+      "worker_pid": 8248,
+      "worker_created_epoch_ms": 1797780988375,
+      "exit_code": 0,
+      "outcome": "SUCCESS"
+    }
+  ],
+  "transitions": [
+    {
+      "task": "A",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 0.001
+    },
+    {
+      "task": "A",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 0.033
+    },
+    {
+      "task": "A",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 11.202
+    },
+    {
+      "task": "B",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 11.203
+    },
+    {
+      "task": "B",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 11.214
+    },
+    {
+      "task": "B",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 32.556
+    },
+    {
+      "task": "C",
+      "from": "READY",
+      "to": "CLAIMED",
+      "at_s": 32.557
+    },
+    {
+      "task": "C",
+      "from": "DISPATCHED",
+      "to": "RUNNING",
+      "at_s": 32.566
+    },
+    {
+      "task": "C",
+      "from": "VERIFYING",
+      "to": "VERIFIED",
+      "at_s": 46.792
+    }
+  ],
+  "continuation_latencies_s": [
+    0.0,
+    0.0
+  ],
+  "artifacts_sha256": {
+    "A.txt": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+    "B.txt": "f9bf288d39776b5ce592dae2da3541f549f68bbe4ea360c34706773ce3303d88",
+    "C.txt": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718"
+  },
+  "receipt": "satu, status delivered",
+  "leaked_workers": 0,
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "note": "Real OMP workers via the mission runner. Verifier = narrow deterministic fixture, not the WP-06 engine."
+}

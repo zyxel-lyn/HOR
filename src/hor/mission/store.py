@@ -538,6 +538,48 @@ class MissionStore:
                            finished_at=utcnow())
             return TaskState.BLOCKED.value
 
+    def mark_run_facts(self, run_id: str, token: int, facts: RunFacts) -> str:
+        """Persist raw execution facts; then decide the next task state.
+
+        Same fencing and lifecycle rules as :meth:`finish_run`, but the outcome
+        is recomputed from the facts (never trusted from the caller).
+        """
+        with self.immediate():
+            r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if r is None:
+                raise StoreError(f"run tidak ada: {run_id}")
+            task_id = r["task_id"]
+            self._assert_active_token(task_id, run_id, token)
+            t = self.get_task(task_id)
+            outcome = classify(facts.exit_code, facts.agent_end, facts.final_stop_reason,
+                               answer=facts.answer, timed_out=facts.timed_out,
+                               cancelled=facts.cancelled,
+                               retry_policy=RetryPolicy(t["retry_policy"]))
+            self._con.execute(
+                "UPDATE runs SET status='EXITED', exit_code=?, agent_end=?, final_stop_reason=?, "
+                "result_ok=?, outcome=?, error=?, finished_at=? WHERE run_id=?",
+                (facts.exit_code, int(bool(facts.agent_end)), facts.final_stop_reason,
+                 int(outcome is Outcome.SUCCESS), outcome.value, facts.error, utcnow(), run_id))
+            self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
+            self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
+            cur = TaskState(t["status"])
+            if cur is not TaskState.RUNNING:
+                self._set_task(task_id, TaskState.BLOCKED, "runner",
+                               f"fakta run dicatat, task berstatus {cur.value}",
+                               finished_at=utcnow())
+                return TaskState.BLOCKED.value
+            if outcome is Outcome.SUCCESS:
+                self._set_task(task_id, TaskState.VERIFYING, "runner", "worker sukses: menunggu verifikasi")
+                return TaskState.VERIFYING.value
+            self._set_task(task_id, TaskState.VERIFYING, "runner", f"outcome={outcome.value}")
+            if may_retry(outcome, RetryPolicy(t["retry_policy"])) and t["attempts"] < t["max_attempts"]:
+                self._set_task(task_id, TaskState.FAILED, "runner", "gagal (retry diizinkan)")
+                self._set_task(task_id, TaskState.READY, "runner", "retry berikutnya")
+                return TaskState.READY.value
+            self._set_task(task_id, TaskState.BLOCKED, "runner",
+                           f"outcome {outcome.value}: tidak diulang otomatis", finished_at=utcnow())
+            return TaskState.BLOCKED.value
+
     def verify_and_attach(self, task_id: str, run_id: str, token: int,
                           verification: dict) -> str:
         """Guarded verification: the ONLY method that may set VERIFIED.
