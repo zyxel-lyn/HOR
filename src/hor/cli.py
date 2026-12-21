@@ -1,0 +1,397 @@
+"""The ``hor`` command line (WP-08).
+
+Operates the real engine and the real persistent store: nothing is simulated.
+Every command takes an explicit mission id, workspace and database, supports
+human-readable and ``--json`` output, and returns a meaningful exit code.
+
+Exit codes:
+  0  success
+  1  usage error (bad arguments, unknown mission)
+  2  refused by the engine (blocked, live owner, unsafe state)
+  3  terminal failure (mission failed)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
+from .mission.runner import MissionRunner
+from .mission.states import MissionState, TaskState
+from .mission.store import MissionStore
+
+EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
+TERMINAL = {MissionState.COMPLETED.value, MissionState.FAILED.value, MissionState.STOPPED.value}
+
+
+class CliError(Exception):
+    def __init__(self, message: str, code: int = EXIT_USAGE):
+        super().__init__(message)
+        self.code = code
+
+
+# --------------------------------------------------------------------- helpers
+def _store(args) -> MissionStore:
+    db = Path(args.database)
+    if not db.is_absolute():
+        raise CliError(f"database harus path absolut: {db}")
+    if not db.parent.is_dir():
+        raise CliError(f"direktori database tidak ada: {db.parent}")
+    return MissionStore(db)
+
+
+def _mission(store: MissionStore, mission_id: str) -> sqlite3.Row:
+    try:
+        return store.get_mission(mission_id)
+    except Exception as e:  # noqa: BLE001
+        raise CliError(f"mission tidak ditemukan: {mission_id}") from e
+
+
+def _emit(args, human: str, data: dict) -> None:
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        print(human)
+
+
+def _runner(store: MissionStore, mission: sqlite3.Row, args) -> MissionRunner:
+    from .adapters.omp import OmpAdapter
+    ws = Path(mission["workspace"])
+    if not ws.is_dir():
+        raise CliError(f"workspace mission tidak ada: {ws}")
+    # Only commands that may execute work get a real adapter.
+    adapter = OmpAdapter() if getattr(args, "subcommand", None) in ("start", "resume") else _NoAdapter()
+    r = MissionRunner(store, adapter, str(ws), None,
+                      getattr(args, "model", None) or "hrt/deepseek-v4.1-flash-1214",
+                      acceptance="deterministic", evidence_dir=str(ws / "evidence"))
+    for row in store.tasks(mission["mission_id"]):
+        art = Path(ws) / f"{row['task_id']}.txt"
+        # The expected content is part of the task row, so the manifest is complete
+        # and the exact-content check cannot be skipped by a missing parameter.
+        r.register_artifact(row["task_id"], str(art),
+                            expected_content=row["expected_content"] or None)
+    return r
+
+
+class _NoAdapter:
+    """For commands that must never launch a worker (report, inspect, status)."""
+
+    from .mission.worker import WorkerKind
+    kind = WorkerKind.OMP
+
+    def spawn(self, req):  # noqa: ARG002
+        raise CliError("command ini tidak boleh menjalankan worker", EXIT_REFUSED)
+
+    def parse(self, *a, **k):  # noqa: ARG002
+        raise CliError("command ini tidak boleh menjalankan worker", EXIT_REFUSED)
+
+
+def _single_runner(mission_id: str) -> bool:
+    """A second runner for the same mission is refused (no duplicate runner)."""
+    lock = Path(os.environ.get("TMP", ".")) / "hor" / f"runner-{mission_id}.lock"
+    if lock.exists():
+        try:
+            pid = int(lock.read_text().strip() or 0)
+        except ValueError:
+            pid = 0
+        if pid and _pid_alive(pid):
+            return False
+        lock.unlink(missing_ok=True)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.write(fd, str(os.getpid()).encode())
+    os.close(fd)
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        from .adapters.base import process_identity
+        process_identity(pid)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _release_runner(mission_id: str) -> None:
+    lock = Path(os.environ.get("TMP", ".")) / "hor" / f"runner-{mission_id}.lock"
+    try:
+        if int(lock.read_text().strip() or 0) == os.getpid():
+            lock.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+# -------------------------------------------------------------------- commands
+def cmd_create(args) -> int:
+    ws = Path(args.workspace).resolve()
+    if not ws.is_dir():
+        raise CliError(f"workspace tidak ada: {ws}")
+    store = _store(args)
+    try:
+        mid = store.create_mission(args.name, str(ws), max_tasks=args.max_tasks)
+    finally:
+        store.close()
+    _emit(args, f"mission dibuat: {mid}", {"mission_id": mid, "workspace": str(ws)})
+    return EXIT_OK
+
+
+def cmd_start(args) -> int:
+    if not _single_runner(args.mission_id):
+        raise CliError(f"runner lain masih aktif untuk mission {args.mission_id}", EXIT_REFUSED)
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        if m["status"] in TERMINAL:
+            raise CliError(f"mission sudah terminal: {m['status']}", EXIT_REFUSED)
+        r = _runner(store, m, args)
+        res = r.run(args.mission_id, max_tasks=args.max_tasks, deadline_s=args.deadline,
+                    task_timeout_s=args.task_timeout)
+    finally:
+        _release_runner(args.mission_id)
+        store.close()
+    _emit(args, f"status: {res.status}\n" + "\n".join(f"  {t}: {f} -> {o} ({s}s)"
+                                                       for t, f, o, s in res.transitions),
+          {"status": res.status, "processed": res.processed, "reason": res.reason,
+           "runs": res.runs, "report": res.report_path,
+           "transitions": [{"task": t, "from": f, "to": o, "at_s": s} for t, f, o, s in res.transitions]})
+    return EXIT_OK if res.status in ("COMPLETED", "BOUNDED", "PAUSED") else EXIT_REFUSED
+
+
+def cmd_status(args) -> int:
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        tasks = store.tasks(args.mission_id)
+    finally:
+        store.close()
+    counts: dict[str, int] = {}
+    for t in tasks:
+        counts[t["status"]] = counts.get(t["status"], 0) + 1
+    deps = {t["task_id"]: json.loads(t["deps"] or "[]") for t in tasks}
+    lines = [f"mission {m['mission_id']}  {m['status']}  ({m['name']})",
+             f"  workspace: {m['workspace']}",
+             f"  task: {len(tasks)}  " + " ".join(f"{k}={v}" for k, v in sorted(counts.items()))]
+    for t in tasks:
+        blocked = [d for d in deps[t["task_id"]] if d]
+        lines.append(f"  - {t['task_id']:<6} {t['status']:<10} attempt {t['attempts']}/{t['max_attempts']}"
+                     + (f"  deps: {','.join(blocked)}" if blocked else ""))
+    _emit(args, "\n".join(lines),
+          {"mission": dict(m), "tasks": [dict(t) for t in tasks], "counts": counts})
+    return EXIT_OK
+
+
+def cmd_pause(args) -> int:
+    return _lifecycle(args, MissionState.PAUSED)
+
+
+def cmd_resume(args) -> int:
+    return _lifecycle(args, MissionState.RUNNING)
+
+
+def cmd_stop(args) -> int:
+    return _lifecycle(args, MissionState.STOPPED)
+
+
+def _lifecycle(args, target: MissionState) -> int:
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        cur = MissionState(m["status"])
+        if cur is target:
+            _emit(args, f"mission sudah {target.value}",
+                  {"mission_id": args.mission_id, "status": target.value, "changed": False})
+            return EXIT_OK
+        if cur.value in TERMINAL and target is MissionState.STOPPED:
+            _emit(args, f"mission sudah terminal: {cur.value}",
+                  {"mission_id": args.mission_id, "status": cur.value, "changed": False})
+            return EXIT_OK
+        if cur.value in TERMINAL:
+            raise CliError(f"mission terminal ({cur.value}) tidak dapat menjadi {target.value}",
+                           EXIT_REFUSED)
+        if target is MissionState.STOPPED:
+            # Stop only cleans up a worker whose identity is confirmed; it never
+            # kills an unconfirmed process.
+            plan = plan_recovery(store._con, args.mission_id)
+            for v in plan.verdicts:
+                if v.verdict == OWNER_DECIDES and v.worker_alive:
+                    raise CliError(f"worker pid {v.worker_pid} masih hidup dan terkonfirmasi; "
+                                   "hentikan dari runner pemiliknya", EXIT_REFUSED)
+        store.mission_to(args.mission_id, target, "owner", args.reason)
+    finally:
+        store.close()
+    _emit(args, f"mission {args.mission_id}: {cur.value} -> {target.value}",
+          {"mission_id": args.mission_id, "from": cur.value, "to": target.value, "changed": True})
+    return EXIT_OK
+
+
+def cmd_report(args) -> int:
+    """Print the durable report. Never launches a worker."""
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        ws = Path(m["workspace"])
+        path = ws / "evidence" / f"mission-report-{args.mission_id[:8]}.json"
+        if not path.is_file():
+            raise CliError(f"laporan belum ada: {path} (jalankan start/resume dulu)", EXIT_REFUSED)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        print(f"laporan: {path}")
+        print(f"  mission : {data['mission']['mission_id']}  {data['mission']['status']}")
+        print(f"  hash    : {data.get('report_sha256')}")
+        for t in data["tasks"]:
+            print(f"  - {t['task_id']:<6} {t['status']:<10} attempt {t['attempts']}/{t['max_attempts']}")
+        for r in data["runs"]:
+            print(f"    run {r['run_id'][:8]} pid={r['worker_pid']} exit={r['exit_code']} {r['outcome']}")
+    return EXIT_OK
+
+
+def cmd_inspect(args) -> int:
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        con = store._con
+        runs = [dict(r) for r in con.execute(
+            "SELECT run_id, task_id, attempt, adapter, worker_pid, worker_created_epoch_ms, status, "
+            "exit_code, outcome, dispatch_attempted_at FROM runs WHERE mission_id=? ORDER BY started_at",
+            (args.mission_id,))]
+        evidence = [dict(r) for r in con.execute(
+            "SELECT task_id, run_id, kind, sha256, bytes FROM evidence WHERE mission_id=?",
+            (args.mission_id,))]
+        verifications = [dict(r) for r in con.execute(
+            "SELECT task_id, run_id, machine_ok, semantic_ok, verifier FROM verifications "
+            "WHERE task_id IN (SELECT task_id FROM tasks WHERE mission_id=?)", (args.mission_id,))]
+        receipts = [dict(r) for r in con.execute(
+            "SELECT kind, idempotency_key, status, attempts FROM delivery_receipts WHERE mission_id=?",
+            (args.mission_id,))]
+        leases = con.execute("SELECT COUNT(*) FROM leases WHERE task_id IN "
+                             "(SELECT task_id FROM tasks WHERE mission_id=?)", (args.mission_id,)).fetchone()[0]
+        plan = plan_recovery(con, args.mission_id)
+    finally:
+        store.close()
+    data = {"mission": dict(m), "runs": runs, "evidence": evidence, "verifications": verifications,
+            "receipts": receipts, "leases": leases,
+            "recovery": {"next_action": plan.next_action,
+                         "verdicts": [vars(v) for v in plan.verdicts]}}
+    human = [f"mission {m['mission_id']}  {m['status']}",
+             f"  recovery berikutnya: {plan.next_action}",
+             f"  lease aktif: {leases}  receipt: {len(receipts)}  evidence: {len(evidence)}",
+             f"  run: {len(runs)}  verifikasi: {len(verifications)}"]
+    for r in runs:
+        human.append(f"  run {r['run_id'][:8]} {r['task_id']:<5} attempt {r['attempt']} pid={r['worker_pid']} "
+                     f"exit={r['exit_code']} {r['outcome']} marker={'ya' if r['dispatch_attempted_at'] else 'tidak'}")
+    for v in plan.verdicts:
+        human.append(f"  ! {v.task_id}: {v.verdict} - {v.reason}")
+    _emit(args, "\n".join(human), data)
+    return EXIT_OK
+
+
+def cmd_doctor(args) -> int:
+    checks: list[tuple[str, bool, str]] = []
+    ws = Path(args.workspace) if args.workspace else None
+    db = Path(args.database)
+    checks.append(("database path absolut", db.is_absolute(), str(db)))
+    checks.append(("direktori database ada", db.parent.is_dir(), str(db.parent)))
+    checks.append(("database ada", db.is_file(), str(db)))
+    if ws:
+        checks.append(("workspace ada", ws.is_dir(), str(ws)))
+        checks.append(("workspace dapat ditulis", os.access(ws, os.W_OK), str(ws)))
+    try:
+        from .adapters.omp import find_omp
+        omp = find_omp()
+        checks.append(("OMP tersedia", True, " ".join(omp)))
+    except Exception as e:  # noqa: BLE001
+        checks.append(("OMP tersedia", False, str(e)[:120]))
+    if db.is_file():
+        try:
+            st = MissionStore(db)
+            n = st._con.execute("SELECT COUNT(*) FROM missions").fetchone()[0]
+            v = st._con.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+            st.close()
+            checks.append(("database dapat dibuka", True, f"{n} mission, schema {v[0] if v else '?'}"))
+        except Exception as e:  # noqa: BLE001
+            checks.append(("database dapat dibuka", False, str(e)[:120]))
+    ok = all(c[1] for c in checks)
+    human = "\n".join(f"  [{'OK' if c[1] else '--'}] {c[0]}: {c[2]}" for c in checks)
+    _emit(args, ("doctor: semua siap\n" if ok else "doctor: ada masalah\n") + human,
+          {"ok": ok, "checks": [{"name": n, "ok": o, "detail": d} for n, o, d in checks]})
+    return EXIT_OK if ok else EXIT_REFUSED
+
+
+# ----------------------------------------------------------------------- parser
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hor", description="HOR mission CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def common(sp, need_mission: bool = True) -> None:
+        if need_mission:
+            sp.add_argument("--mission-id", required=True, help="Mission ID eksplisit")
+        sp.add_argument("--database", required=True, help="Path absolut file SQLite mission")
+        sp.add_argument("--json", action="store_true", help="Keluaran JSON")
+
+    create = sub.add_parser("mission", help="operasi mission")
+    msub = create.add_subparsers(dest="subcommand", required=True)
+
+    sp = msub.add_parser("create", help="buat mission baru")
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--workspace", required=True)
+    sp.add_argument("--max-tasks", type=int, default=None)
+    common(sp, need_mission=False)
+    sp.set_defaults(func=cmd_create)
+
+    for name, fn, extra in (("start", cmd_start, True), ("status", cmd_status, False),
+                            ("pause", cmd_pause, False), ("resume", cmd_resume, True),
+                            ("stop", cmd_stop, False), ("report", cmd_report, False),
+                            ("inspect", cmd_inspect, False)):
+        sp = msub.add_parser(name)
+        common(sp)
+        sp.add_argument("--reason", default="diminta owner")
+        if extra:                       # commands that may run the engine
+            sp.add_argument("--max-tasks", type=int, default=5)
+            sp.add_argument("--deadline", type=int, default=900)
+            sp.add_argument("--task-timeout", type=int, default=300)
+            sp.add_argument("--model", default=None, help="provider/model eksplisit")
+        sp.set_defaults(func=fn)
+
+    doc = sub.add_parser("doctor", help="periksa kesiapan environment")
+    doc.add_argument("--database", required=True)
+    doc.add_argument("--workspace", default=None)
+    doc.add_argument("--json", action="store_true")
+    doc.set_defaults(func=cmd_doctor)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "mission" and not hasattr(args, "func"):
+        print("gunakan: hor mission {create,start,status,pause,resume,stop,report,inspect}",
+              file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        return args.func(args)
+    except CliError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return e.code
+    except Exception as e:  # noqa: BLE001
+        # Engine refusals (TransitionError, StoreError, ...) are reported as a
+        # refusal with a real message, never as a traceback.
+        from .mission.store import StoreError
+        from .mission.states import TransitionError
+        if isinstance(e, (StoreError, TransitionError, sqlite3.DatabaseError)):
+            print(f"ditolak: {e}", file=sys.stderr)
+            return EXIT_REFUSED
+        raise
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

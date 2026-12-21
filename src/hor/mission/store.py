@@ -226,7 +226,8 @@ class MissionStore:
                  deps: list[str] | None = None, priority: int = 0,
                  manifest_pos: int = 0, assigned_agent: str | None = None,
                  resource_key: str | None = None, max_attempts: int = 2,
-                 retry_policy: RetryPolicy = RetryPolicy.NEVER) -> None:
+                 retry_policy: RetryPolicy = RetryPolicy.NEVER,
+                 expected_content: str | None = None) -> None:
         with self.immediate():
             known = {r[0] for r in self._con.execute(
                 "SELECT task_id FROM tasks WHERE mission_id=?", (mission_id,))}
@@ -236,10 +237,11 @@ class MissionStore:
             self._con.execute(
                 "INSERT INTO tasks (task_id,mission_id,title,instruction,deps,status,"
                 "priority,manifest_pos,assigned_agent,resource_key,max_attempts,retry_policy,"
-                "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "expected_content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, mission_id, title, instruction, json.dumps(deps or []),
                  TaskState.PENDING.value, priority, manifest_pos, assigned_agent,
-                 resource_key, max_attempts, retry_policy.value, utcnow(), utcnow()))
+                 resource_key, max_attempts, retry_policy.value, expected_content,
+                 utcnow(), utcnow()))
 
     def get_task(self, task_id: str) -> sqlite3.Row:
         row = self._con.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()

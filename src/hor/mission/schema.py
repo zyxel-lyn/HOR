@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 2, priority INTEGER NOT NULL DEFAULT 0,
     manifest_pos INTEGER NOT NULL DEFAULT 0, assigned_agent TEXT, resource_key TEXT,
-    artifact_path TEXT, artifact_sha256 TEXT, verification_id TEXT,
+    artifact_path TEXT, artifact_sha256 TEXT, verification_id TEXT, expected_content TEXT,
     adjudication TEXT, adjudicated_by TEXT, retry_policy TEXT NOT NULL DEFAULT 'never',
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, error TEXT,
     UNIQUE (mission_id, task_id));
