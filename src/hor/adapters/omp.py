@@ -237,6 +237,13 @@ class OmpAdapter:
         policy = req.retry_policy if req else RetryPolicy.NEVER
         outcome = classify(exit_code, agent_end, stop, answer=answer, timed_out=timed_out,
                            cancelled=cancelled, retry_policy=policy)
+        # HOR-031: an incomplete capture is never a success, even when the
+        # parser found agent_end - the stream we read may be missing the end.
+        capture = live.capture_status()
+        if outcome is Outcome.SUCCESS and not capture["complete"]:
+            outcome = Outcome.OUTCOME_UNKNOWN
+            err = (err or "") + f"\ncapture tidak lengkap: truncated={capture['truncated']} " \
+                               f"errors={capture['errors']}"
         return WorkerResult(run_id=live.run_id, ok=outcome is Outcome.SUCCESS,
                             outcome=outcome, exit_code=exit_code, agent_end=agent_end,
                             final_stop_reason=stop, answer=answer, worker_pid=live.pid,

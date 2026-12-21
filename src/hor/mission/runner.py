@@ -85,6 +85,7 @@ class RunnerResult:
     reason: str = ""
     recovery: RecoveryPlan | None = None
     recovery_actions: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 class MissionRunner:
@@ -100,8 +101,12 @@ class MissionRunner:
         self.provider_model = provider_model
         self.acceptance = acceptance
         self.reviewer = reviewer
+        # Per-instance state: a class-level dict would leak between runners.
+        self._artifacts: dict[str, str] = {}
         self.expected: dict[str, str] = {}
         self.baseline: dict[str, str] = {}
+        self._baseline_attempt: dict[str, int] = {}
+        self._verified_at: float | None = None
         self.evidence_dir = str(Path(evidence_dir or Path(self.workspace) / "evidence"))
         self._worker: WorkerLike | None = None
         self._t0 = time.time()
@@ -146,6 +151,15 @@ class MissionRunner:
         runner_pid = os.getpid()
         # Real identity of the runner process, not a placeholder.
         runner_created = process_identity(runner_pid)
+
+        # HOR-028: a run that already EXITED but whose task is still VERIFYING is
+        # finished work, not new work. Continue verification BEFORE claiming
+        # anything, and never re-run the worker.
+        if recover:
+            for row in self.store.tasks(mission_id):
+                if row["status"] == TaskState.VERIFYING.value:
+                    res.notes.append(f"melanjutkan verifikasi {row['task_id']} tanpa menjalankan ulang worker")
+                    self._resume_verification(res, row["task_id"])
 
         try:
             while res.processed < max_tasks and time.time() - started < deadline_s:
@@ -198,6 +212,10 @@ class MissionRunner:
                                     timeout_s=int(min(task_timeout_s, remaining)),
                                     retry_policy=RetryPolicy(row["retry_policy"]),
                                     run_id=claim.run_id)
+                # HOR-032: the baseline belongs to THIS attempt, taken at dispatch
+                # and persisted, so recovery reuses it instead of re-snapshotting
+                # the worker's own output.
+                self._persist_manifest(claim)
                 try:
                     live = self.adapter.spawn(req)
                 except Exception as e:  # noqa: BLE001
@@ -327,8 +345,58 @@ class MissionRunner:
         return code, True if code is None else timed_out
 
     # ------------------------------------------------------------ helpers
-    _artifacts: dict[str, str] = {}
-    _verified_at: float | None = None
+
+    def _persist_manifest(self, claim: "Claim") -> None:
+        """Record the trusted manifest for this attempt (HOR-032).
+
+        Stored as JSON evidence bound to the run, so a later recovery uses the
+        SAME baseline instead of snapshotting the artifact the worker produced.
+        """
+        tid = claim.task_id
+        art = self._artifacts.get(tid)
+        if art is None:
+            return
+        p = Path(art)
+        sha = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        self.baseline[tid] = sha if sha is not None else ""
+        self._baseline_attempt[tid] = claim.attempt
+        entry = {
+            "task_id": tid,
+            "run_id": claim.run_id,
+            "attempt": claim.attempt,
+            "artifact_path": art,
+            "expected_content": self.expected.get(tid),
+            "acceptance_policy": self.acceptance,
+            "baseline_sha256": sha,
+            "captured_at": "dispatch",
+        }
+        out = Path(self.evidence_dir) / "manifests"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{claim.run_id}.json").write_text(json.dumps(entry, indent=2), encoding="utf-8")
+
+    def _load_manifest(self, run_id: str) -> dict | None:
+        p = Path(self.evidence_dir) / "manifests" / f"{run_id}.json"
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _resume_verification(self, res: "RunnerResult", tid: str) -> None:
+        """HOR-028: verify a finished run whose task is stuck in VERIFYING.
+
+        Uses only persisted state (manifest, provenance, run facts). No worker
+        is launched, and the fencing token comes from the run record itself.
+        """
+        run = self.store._con.execute(
+            "SELECT * FROM runs WHERE task_id=? AND status='EXITED' "
+            "ORDER BY attempt DESC LIMIT 1", (tid,)).fetchone()
+        if run is None:
+            self.store.task_to(tid, TaskState.PARTIAL, "recovery",
+                               "VERIFYING tanpa run EXITED: butuh adjudikasi owner")
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+            return
+        claim = Claim(task_id=tid, run_id=run["run_id"], fencing_token=run["fencing_token"],
+                      attempt=run["attempt"], mission_id=run["mission_id"])
+        self._verify(res, tid, claim)
 
     def _verify(self, res: "RunnerResult", tid: str, claim: "Claim") -> None:
         """Run the real verification pipeline for one finished attempt.
@@ -356,13 +424,18 @@ class MissionRunner:
             self._log(res, tid, "VERIFYING", "PARTIAL")
             return
         run = self.store.get_run(claim.run_id)
+        # HOR-032: reuse the persisted baseline of THIS run; never snapshot again.
+        manifest = self._load_manifest(claim.run_id)
+        baseline = manifest["baseline_sha256"] if manifest else self.baseline.get(tid)
+        if baseline == "":
+            baseline = None
         request = VerificationRequest(
             mission_id=run["mission_id"], task_id=tid, run_id=claim.run_id,
             workspace=self.workspace, run_task_id=run["task_id"],
             run_mission_id=run["mission_id"], run_status=run["status"],
             worker_identity=run["adapter"], artifact_path=artifact,
             expected_content=expected,
-            baseline_sha256=self.baseline.get(tid),
+            baseline_sha256=baseline,
             already_accepted=tuple(self.store.accepted_hashes(tid)),
         )
         verdict = machine_verify(request)
@@ -450,6 +523,23 @@ class MissionRunner:
             "generated_at": __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc).isoformat(),
         }
+        # HOR-029: the report is the durable artifact; the receipt is only
+        # delivery. Decide from what is already on disk, never by re-running.
+        key = f"{res.mission_id}:final"
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            stored = existing.pop("report_sha256", None)
+            actual = hashlib.sha256(
+                json.dumps(existing, indent=2, default=str).encode("utf-8")).hexdigest()
+            if stored and stored == actual:
+                # Already delivered and intact: do not rewrite it, just finish the
+                # receipt if delivery never completed.
+                status, _ = self.store.open_receipt(res.mission_id, "final_report", key)
+                if status != "delivered":
+                    self.store.mark_receipt(res.mission_id, "final_report", key, "delivered",
+                                            error="recovery: report sudah ada dan terverifikasi")
+                return str(path)
+
         data = json.dumps(payload, indent=2, default=str).encode("utf-8")
         digest = hashlib.sha256(data).hexdigest()
         payload["report_sha256"] = digest
@@ -457,10 +547,8 @@ class MissionRunner:
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(data)
         os.replace(tmp, path)                 # atomic: no half-written report
-        # idempotent receipt: the same key can only be delivered once
-        key = f"{res.mission_id}:final"
         status, new = self.store.open_receipt(res.mission_id, "final_report", key)
-        if new:
+        if status != "delivered":
             self.store.mark_receipt(res.mission_id, "final_report", key, "delivered")
         return str(path)
 

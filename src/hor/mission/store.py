@@ -483,6 +483,66 @@ class MissionStore:
                 # exist for this run. Launching again would duplicate execution.
                 raise StoreError(f"run {run_id}: dispatch marker sudah tercatat")
 
+    def rearm_undispatched(self, run_id: str, actor: str = "recovery") -> str:
+        """Return a claim that was never dispatched to the queue (HOR-027).
+
+        This refuses to act unless the run really was never dispatched: no
+        dispatch marker, no worker identity. It does not consume the retry
+        budget, does not create a phantom execution attempt, and does not go
+        through :meth:`finish_run` (which would record an execution that never
+        happened).
+
+        The run is closed as ABORTED with an explicit reason, the task returns
+        to the queue, and the whole check-and-mutate happens in ONE transaction
+        so a live owner cannot be robbed in between (HOR-030).
+        """
+        with self.immediate():
+            r = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if r is None:
+                raise StoreError(f"run tidak ada: {run_id}")
+            task_id = r["task_id"]
+            if r["status"] not in ("ACTIVE", "DISPATCHED", "WAITING"):
+                raise StoreError(f"run {run_id} tidak aktif: {r['status']}")
+            if r["dispatch_attempted_at"] is not None:
+                raise StoreError(f"run {run_id} sudah dispatch: tidak boleh di-rearm")
+            if r["worker_pid"] is not None:
+                raise StoreError(f"run {run_id} punya identitas worker: tidak boleh di-rearm")
+            lease = self._con.execute("SELECT * FROM leases WHERE task_id=?", (task_id,)).fetchone()
+            if lease is None or lease["run_id"] != run_id:
+                raise StoreError(f"lease bukan milik run {run_id}: tidak boleh di-rearm")
+            # A live owner keeps its claim: recovery must not take it over.
+            from hor.adapters.base import AdapterError, process_identity
+            try:
+                actual = process_identity(lease["owner_pid"])
+                alive = abs(actual - lease["owner_created_epoch_ms"]) <= 2000
+            except AdapterError:
+                alive = False
+            except Exception:  # noqa: BLE001
+                alive = True                      # unknown identity: never take over
+            if alive:
+                raise StoreError(
+                    f"owner runner pid {lease['owner_pid']} masih hidup: claim tidak boleh direbut")
+            t = self.get_task(task_id)
+            # The attempt number is reused by the next claim, so the aborted run
+            # keeps its row but releases the UNIQUE(task_id, attempt) slot by
+            # recording it under a negative attempt. Evidence is not deleted.
+            self._con.execute(
+                "UPDATE runs SET status='ABORTED', outcome='ABORTED', attempt=-attempt, error=?, "
+                "finished_at=? WHERE run_id=?",
+                ("recovery: claim tanpa dispatch, tidak pernah ada worker", utcnow(), run_id))
+            self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
+            self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
+            # attempts was incremented by claim(); undo it: nothing executed.
+            self._con.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE task_id=?",
+                              (task_id,))
+            self._con.execute(
+                "UPDATE missions SET tasks_done=MAX(tasks_done-1,0), updated_at=? WHERE mission_id=?",
+                (utcnow(), t["mission_id"]))
+            target = TaskState.READY if t["status"] in ("PENDING", "READY", "CLAIMED") else TaskState.BLOCKED
+            self._set_task(task_id, target, actor,
+                           f"rearm: run {run_id[:8]} belum pernah dispatch; attempt tidak dihitung")
+            return target.value
+
     def heartbeat(self, run_id: str, token: int, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
         with self.immediate():
             r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
