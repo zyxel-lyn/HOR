@@ -335,7 +335,8 @@ class CrossPlatformDiscovery(unittest.TestCase):
 
     def test_import_without_windir(self):
         code = ("import os,sys; os.environ.pop('HOR_OMP_CLI',None); os.environ.pop('WINDIR',None);"
-                "os.environ['PATH']=''; os.environ['HOR_BUN']=r'C:\\\\tidak\\\\ada\\\\bun.exe';"
+                "os.environ['PATH']='';"
+                "os.environ['HOR_BUN']=os.path.join(os.sep, 'tidak', 'ada', 'bun.exe');"
                 f"sys.path[:0]=[r'{ROOT / 'src'}', r'{ROOT}'];"
                 "import tests.mission.test_adapters as m; print('import OK')")
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)

@@ -1,0 +1,60 @@
+{
+  "positive": {
+    "mission_id": "ffc15d19-97ce-455c-a125-27b4a8798347",
+    "hermes_runtime": "C:\\Users\\user\\AppData\\Local\\hermes\\hermes-agent\\.hermes\\bin\\hermes.EXE",
+    "hermes_exit": 0,
+    "hermes_duration_s": 22.83,
+    "graph": {
+      "A": [],
+      "B": [
+        "A"
+      ],
+      "C": [
+        "B"
+      ]
+    },
+    "runner_status": "COMPLETED",
+    "task_status": {
+      "A": "VERIFIED",
+      "B": "VERIFIED",
+      "C": "VERIFIED"
+    },
+    "rea_evidence": [
+      [
+        "C",
+        "rea_inspection",
+        "rea:inspect_artifact",
+        "c6a68b7b9e31"
+      ]
+    ],
+    "receipts": [
+      [
+        "final_report",
+        "delivered"
+      ]
+    ]
+  },
+  "negative": {
+    "mission_id": "8c0a9760-81cd-4311-8002-212354825470",
+    "hermes_runtime": "C:\\Users\\user\\AppData\\Local\\hermes\\hermes-agent\\.hermes\\bin\\hermes.EXE",
+    "hermes_exit": 0,
+    "hermes_duration_s": 33.92,
+    "graph": {
+      "A": [],
+      "B": [
+        "A"
+      ],
+      "C": [
+        "B"
+      ]
+    },
+    "runner_status": "FAILED",
+    "task_status": {
+      "A": "VERIFIED",
+      "B": "VERIFIED",
+      "C": "PARTIAL"
+    },
+    "rea_evidence": [],
+    "receipts": []
+  }
+}

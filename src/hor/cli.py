@@ -236,6 +236,54 @@ def cmd_resume(args) -> int:
     return _run_engine(args)
 
 
+def cmd_submit(args) -> int:
+    """hor mission submit: ONE master directive -> a validated mission.
+
+    Hermes runtime compiles the directive (native orchestration); the
+    deterministic compiler validates the result. Nothing is executed here.
+    """
+    from .mission.directive import hermes_compile, validate_hermes_compilation
+
+    if args.directive_file:
+        text = Path(args.directive_file).read_text(encoding="utf-8")
+    else:
+        text = sys.stdin.read()
+    if not text.strip():
+        raise CliError("direktif kosong")
+    ws = Path(args.workspace).resolve()
+    if not ws.is_dir():
+        raise CliError(f"workspace tidak ada: {ws}")
+
+    comp = hermes_compile(text, model=args.model)
+    plan = validate_hermes_compilation(comp, ws, text)
+    if not plan.ok:
+        raise CliError("direktif tidak dapat dijalankan: " + "; ".join(plan.errors or
+                       [r.reason for r in plan.requirements if not r.resolved]), EXIT_REFUSED)
+
+    store = _store(args)
+    try:
+        mid = store.create_mission(args.name or "submitted", str(ws), max_tasks=args.max_tasks)
+        for i, task in enumerate(plan.tasks):
+            store.add_task(mid, task.task_id, task.task_id, task.instruction,
+                           deps=list(task.deps), manifest_pos=i,
+                           expected_content=task.expected_content)
+        out = ws / "evidence" / "directive-plan.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(plan.to_json(), encoding="utf-8")
+    finally:
+        store.close()
+    _emit(args, f"mission dibuat dari direktif: {mid}\n"
+                f"  runtime: {comp.runtime} ({comp.duration_s}s, exit {comp.exit_code})\n"
+                f"  task: " + " ".join(f"{t.task_id}({'>'.join(t.deps) or '-'})" for t in plan.tasks) +
+                f"\n  requirement: {len(plan.requirements)} (semua resolved)\n  plan: {out}",
+          {"mission_id": mid, "runtime": comp.runtime, "hermes_exit": comp.exit_code,
+           "hermes_duration_s": comp.duration_s, "directive_sha256": plan.directive_sha256,
+           "tasks": [vars(t) for t in plan.tasks],
+           "requirements": [vars(r) for r in plan.requirements],
+           "plan_path": str(out)})
+    return EXIT_OK
+
+
 def cmd_status(args) -> int:
     store = _store(args)
     try:
@@ -436,6 +484,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--manifest", default=None, help="JSON: {\"tasks\": [...]} divalidasi sebelum ditulis")
     common(sp, need_mission=False)
     sp.set_defaults(func=cmd_create)
+
+    sp = msub.add_parser("submit", help="satu direktif master -> mission tervalidasi (Hermes runtime)")
+    sp.add_argument("--workspace", required=True)
+    sp.add_argument("--name", default=None)
+    sp.add_argument("--max-tasks", type=int, default=None)
+    sp.add_argument("--model", default=None, help="model Hermes eksplisit")
+    sp.add_argument("--directive-file", default=None, help="file direktif (default: stdin)")
+    common(sp, need_mission=False)
+    sp.set_defaults(func=cmd_submit)
 
     for name, fn, extra in (("start", cmd_start, True), ("status", cmd_status, False),
                             ("pause", cmd_pause, False), ("resume", cmd_resume, True),

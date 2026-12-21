@@ -767,18 +767,28 @@ class MissionStore:
 
     # ------------------------------------------------------------ evidence
     def add_evidence(self, run_id: str, token: int, kind: str, path: str,
-                     sha256: str, source: str) -> str:
+                     sha256: str, source: str, note: str | None = None) -> str:
+        """Attach evidence to a run.
+
+        This is not a worker mutation: an independent inspector (REA) attaches
+        evidence after the worker has finished, so the lease is already gone.
+        The run identity, task and mission binding and the fencing token are
+        still verified exactly.
+        """
         with self.immediate():
-            r = self._con.execute("SELECT task_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if r is None:
+            run = self._con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if run is None:
                 raise StoreError(f"run tidak ada: {run_id}")
-            run = self._assert_active_token(r["task_id"], run_id, token)
+            if int(run["fencing_token"]) != int(token):
+                raise StoreError(f"fencing token tidak cocok untuk run {run_id}")
+            if run["status"] not in ("EXITED", "RUNNING", "DISPATCHED", "WAITING", "ACTIVE"):
+                raise StoreError(f"run {run_id} tidak dapat diberi evidence: status {run['status']}")
             eid = str(uuid.uuid4())
             self._con.execute(
                 "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,"
-                "source,fencing_token,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "source,fencing_token,created_at,note) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (eid, run["task_id"], run_id, run["mission_id"], kind, path, sha256, source,
-                 token, utcnow()))
+                 token, utcnow(), note))
             return eid
 
     # ------------------------------------------------------------ delivery

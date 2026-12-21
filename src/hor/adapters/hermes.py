@@ -25,8 +25,9 @@ def find_hermes() -> list[str]:
     if found:
         return [found]
     if sys.platform == "win32":
-        candidate = Path(os.environ["LOCALAPPDATA"]) / "hermes" / "bin" / "hermes.exe"
-        if candidate.is_file():
+        local = os.environ.get("LOCALAPPDATA")
+        candidate = Path(local) / "hermes" / "bin" / "hermes.exe" if local else None
+        if candidate is not None and candidate.is_file():
             return [str(candidate)]
     raise AdapterError("hermes tidak ditemukan: set HOR_HERMES_CLI")
 

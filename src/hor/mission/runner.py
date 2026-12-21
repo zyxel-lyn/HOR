@@ -103,6 +103,8 @@ class MissionRunner:
         self.reviewer = reviewer
         # Per-instance state: a class-level dict would leak between runners.
         self._artifacts: dict[str, str] = {}
+        self.inspector = None          # callable(task_id, artifact_path) -> dict
+        self.inspection_required: set[str] = set()
         self.expected: dict[str, str] = {}
         self.baseline: dict[str, str] = {}
         self._baseline_attempt: dict[str, int] = {}
@@ -324,6 +326,13 @@ class MissionRunner:
         if pending and verdict != "INCOMPLETE":
             res.reason = "pending: " + ",".join(pending)
         if verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS"):
+            # HOR-039: no report is marked delivered unless every required
+            # inspection is persisted for every verified task.
+            missing = self._missing_required_inspections(mission_id)
+            if missing:
+                res.status = "BLOCKED"
+                res.reason = "required inspection belum lengkap: " + ",".join(missing)
+                return res
             res.report_path = self._write_report(res)
         if res.status == "INCOMPLETE":
             res.status = "BOUNDED"
@@ -384,6 +393,7 @@ class MissionRunner:
             "artifact_path": art,
             "expected_content": self.expected.get(tid),
             "acceptance_policy": self.acceptance,
+            "inspection_required": tid in self.inspection_required,
             "baseline_sha256": sha,
             "captured_at": "dispatch",
         }
@@ -489,6 +499,30 @@ class MissionRunner:
         if not verdict.ok:
             self._reject(res, tid, "verifikasi mesin gagal: " + ",".join(verdict.failed()))
             return
+        # HOR-039: a REQUIRED independent inspection happens inside the
+        # lifecycle, before any adjudication. If it fails, times out or is
+        # unavailable, the task is never VERIFIED.
+        inspection = None
+        needs_inspection = bool(manifest.get("inspection_required")) or tid in self.inspection_required
+        if needs_inspection:
+            if self.inspector is None:
+                self._reject(res, tid, "manifest mewajibkan REA tetapi inspector tidak tersedia")
+                return
+            try:
+                inspection = self.inspector(tid, artifact)
+            except Exception as e:  # noqa: BLE001
+                self._reject(res, tid, f"REA gagal: {str(e)[:160]}")
+                return
+            if not (isinstance(inspection, dict) and inspection.get("evidence_id")):
+                self._reject(res, tid, "REA tidak menghasilkan evidence_id: verifikasi ditolak")
+                return
+            # Evidence is stored BEFORE the verification is declared passed.
+            self.store.add_evidence(
+                claim.run_id, claim.fencing_token, kind="rea_inspection",
+                path=inspection.get("evidence_path") or artifact,
+                sha256=inspection.get("subject_sha256") or verdict.artifact_sha256,
+                source=f"rea:{inspection.get('operation', 'inspect_artifact')}",
+                note=json.dumps(inspection, default=str))
         content = Path(artifact).read_text(encoding="utf-8", errors="replace")
         if policy == ACCEPTANCE_DETERMINISTIC:
             # The mission declared that deterministic acceptance is enough.
@@ -530,6 +564,29 @@ class MissionRunner:
 
     def _artifact_for(self, task_id: str) -> str | None:
         return self._artifacts.get(task_id)
+
+    def _missing_required_inspections(self, mission_id: str) -> list[str]:
+        """Tasks that require an inspection but have no persisted REA evidence."""
+        missing: list[str] = []
+        for row in self.store.tasks(mission_id):
+            if row["status"] != TaskState.VERIFIED.value:
+                continue
+            manifest_path = Path(self.evidence_dir) / "manifests"
+            required = False
+            if manifest_path.is_dir():
+                for f in manifest_path.glob("*.json"):
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
+                        required = True
+                        break
+            if not required:
+                continue
+            has_evidence = self.store._con.execute(
+                "SELECT COUNT(*) FROM evidence WHERE task_id=? AND kind='rea_inspection'",
+                (row["task_id"],)).fetchone()[0]
+            if not has_evidence:
+                missing.append(row["task_id"])
+        return missing
 
     def _write_report(self, res: RunnerResult) -> str:
         """One durable report built from the WHOLE mission, written atomically."""

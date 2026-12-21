@@ -199,9 +199,10 @@ class Hor026PortableDiscovery(unittest.TestCase):
     def test_module_imports_without_omp(self):
         """Import must not raise when OMP is absent (decorator evaluated at import)."""
         import subprocess
+        # Portable: never assume WINDIR (it does not exist on Linux).
         code = ("import os,sys; os.environ.pop('HOR_OMP_CLI',None);"
-                "os.environ['PATH']=os.path.join(os.environ['WINDIR'],'System32');"
-                "os.environ['HOR_BUN']=r'C:\\\\tidak\\\\ada\\\\bun.exe';"
+                "os.environ['PATH']=os.path.join(os.environ.get('WINDIR') or os.environ.get('SystemRoot') or '', 'System32') if os.name=='nt' else '/nonexistent';"
+                "os.environ['HOR_BUN']=os.path.join(os.sep, 'tidak', 'ada', 'bun.exe');"
                 f"sys.path[:0]=[r'{Path(__file__).resolve().parents[2] / 'src'}',"
                 f"r'{Path(__file__).resolve().parents[2]}'];"
                 "import tests.mission.test_adapters as m; print('import OK')")

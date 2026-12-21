@@ -37,3 +37,11 @@ evidence/*.private.json
 .DS_Store
 Thumbs.db
 desktop.ini
+native_run*/
+pilot_run*/
+rec_run*/
+ma_run*/
+na_out*.txt
+na_err*.txt
+pilot*_out.json
+pilot*_err.txt
