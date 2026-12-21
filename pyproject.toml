@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hor"
-version = "0.1.0a0"
+version = "0.2.0rc1"
 description = "Multi-Agent Orchestration Framework integrating Hermes, Oh My Pi, and REA"
 readme = "README.md"
 requires-python = ">=3.10"
