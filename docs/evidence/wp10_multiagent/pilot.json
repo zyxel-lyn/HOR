@@ -1,0 +1,128 @@
+{
+ "directive_sha256": "b152845cd7fc4ff31666a36b24371b81d40d1fd9c548fbf9df52d2acbb77d8d6",
+ "mission_id": "50ca6f37-3057-4e68-a312-9e6004eb0938",
+ "dependency_graph": {
+  "A": [],
+  "B": [
+   "A"
+  ],
+  "C": [
+   "B"
+  ]
+ },
+ "agents": {
+  "hermes": [
+   "menerima direktif",
+   "menyusun requirement manifest",
+   "membentuk dependency graph",
+   "adjudikasi evidence"
+  ],
+  "omp": [
+   "A",
+   "B",
+   "C"
+  ],
+  "rea": [
+   "rea"
+  ]
+ },
+ "runner_status": "COMPLETED",
+ "continuation_latencies_s": [
+  0.0,
+  0.0
+ ],
+ "task_status": {
+  "A": "VERIFIED",
+  "B": "VERIFIED",
+  "C": "VERIFIED"
+ },
+ "artifacts_sha256": {
+  "A": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+  "B": "b92c3bc51ddf3372d529f77dee219ad6b31f97c3bbdc9b52d6a926bc30acbcc3",
+  "C": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718"
+ },
+ "runs": [
+  {
+   "run_id": "99d521ca-4baa-44ab-8a63-8822d25db52b",
+   "task_id": "A",
+   "attempt": 1,
+   "worker_pid": 6424,
+   "worker_created_epoch_ms": 1797876278039,
+   "status": "EXITED",
+   "exit_code": 0,
+   "outcome": "SUCCESS"
+  },
+  {
+   "run_id": "d1010148-ce4a-4767-a2a4-f3417c154573",
+   "task_id": "B",
+   "attempt": 1,
+   "worker_pid": 28912,
+   "worker_created_epoch_ms": 1797876287513,
+   "status": "EXITED",
+   "exit_code": 0,
+   "outcome": "SUCCESS"
+  },
+  {
+   "run_id": "043ae288-45a2-4f8c-bb62-c74b50805ad2",
+   "task_id": "C",
+   "attempt": 1,
+   "worker_pid": 21008,
+   "worker_created_epoch_ms": 1797876299365,
+   "status": "EXITED",
+   "exit_code": 0,
+   "outcome": "SUCCESS"
+  }
+ ],
+ "evidence": [
+  {
+   "task_id": "A",
+   "run_id": "99d521ca-4baa-44ab-8a63-8822d25db52b",
+   "sha256": "86162ecb7a76079ed6ffdb817c63fdb768b365b77136fa84999d6280139d238c",
+   "verifier": "deterministic-acceptance-policy"
+  },
+  {
+   "task_id": "B",
+   "run_id": "d1010148-ce4a-4767-a2a4-f3417c154573",
+   "sha256": "b92c3bc51ddf3372d529f77dee219ad6b31f97c3bbdc9b52d6a926bc30acbcc3",
+   "verifier": "deterministic-acceptance-policy"
+  },
+  {
+   "task_id": "C",
+   "run_id": "043ae288-45a2-4f8c-bb62-c74b50805ad2",
+   "sha256": "26f82d2e111faa22a0ca7fb937d39d8dc42cbf00ac8a4ede8fec4da58a521718",
+   "verifier": "deterministic-acceptance-policy"
+  }
+ ],
+ "rea_evidence": {
+  "A": {
+   "evidence_id": "ev_7cfe6cbf26f8530330a6914e2ea0e991ecb67296b8bcc22baf5996dc77e884a5",
+   "subject_sha256": "08afc4cd2e7b32055c4d520bc8487bc9763f3c500f2fa30ff101834c4b45f8f3",
+   "subject_kind": "directory",
+   "operation": "inspect_artifact",
+   "confidence": "observed"
+  },
+  "B": {
+   "evidence_id": "ev_7cfe6cbf26f8530330a6914e2ea0e991ecb67296b8bcc22baf5996dc77e884a5",
+   "subject_sha256": "08afc4cd2e7b32055c4d520bc8487bc9763f3c500f2fa30ff101834c4b45f8f3",
+   "subject_kind": "directory",
+   "operation": "inspect_artifact",
+   "confidence": "observed"
+  },
+  "C": {
+   "evidence_id": "ev_7cfe6cbf26f8530330a6914e2ea0e991ecb67296b8bcc22baf5996dc77e884a5",
+   "subject_sha256": "08afc4cd2e7b32055c4d520bc8487bc9763f3c500f2fa30ff101834c4b45f8f3",
+   "subject_kind": "directory",
+   "operation": "inspect_artifact",
+   "confidence": "observed"
+  }
+ },
+ "leases": 0,
+ "receipts": [
+  [
+   "final_report",
+   "delivered"
+  ]
+ ],
+ "provider_model": "hrt/deepseek-v4.1-flash-1214",
+ "note": "Satu direktif master dikompilasi Hermes, dieksekusi worker OMP nyata, diperiksa REA nyata via MCP stdio (inspect_artifact pada direktori mission; file .txt tunggal ditolak REA sebagai unsupported)."
+}

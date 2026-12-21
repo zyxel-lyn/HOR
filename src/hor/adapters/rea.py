@@ -29,6 +29,12 @@ def find_rea() -> tuple[str, str]:
     entry = os.environ.get("HOR_REA_ENTRY")
     if node and entry:
         return node, entry
+    if not rea_dir:
+        # Standard local installation (per-user), so no env var is required.
+        for candidate in (Path(os.environ.get("LOCALAPPDATA", "")) / "rea", Path.home() / "rea"):
+            if candidate.is_dir() and list(candidate.glob("cli/node_modules/rea-agents/scripts/rea.mjs")):
+                rea_dir = str(candidate)
+                break
     if rea_dir:
         base = Path(rea_dir)
         nodes = sorted(base.glob("node*/node-*/node.exe"))
