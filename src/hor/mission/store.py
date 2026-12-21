@@ -105,6 +105,11 @@ class RunFacts:
     worker_pid: int | None = None
     worker_created_epoch_ms: int | None = None
     error: str | None = None
+    # Capture facts (HOR-035): an incomplete capture can never be SUCCESS.
+    capture_complete: bool = True
+    capture_truncated: bool = False
+    capture_bytes: int = 0
+    capture_errors: tuple[str, ...] = ()
 
 
 class MissionStore:
@@ -528,10 +533,15 @@ class MissionStore:
             # The attempt number is reused by the next claim, so the aborted run
             # keeps its row but releases the UNIQUE(task_id, attempt) slot by
             # recording it under a negative attempt. Evidence is not deleted.
+            # The aborted run keeps its row (evidence) and its real attempt number
+            # in attempt_original; a negative attempt releases the partial UNIQUE
+            # index slot so the same attempt can be claimed again, repeatedly,
+            # without a phantom attempt being counted (HOR-034).
             self._con.execute(
-                "UPDATE runs SET status='ABORTED', outcome='ABORTED', attempt=-attempt, error=?, "
-                "finished_at=? WHERE run_id=?",
-                ("recovery: claim tanpa dispatch, tidak pernah ada worker", utcnow(), run_id))
+                "UPDATE runs SET status='ABORTED', outcome='ABORTED', attempt_original=attempt, "
+                "attempt=-(attempt * 1000 + (SELECT COUNT(*) FROM runs WHERE task_id=? AND status='ABORTED')), "
+                "error=?, finished_at=? WHERE run_id=?",
+                (task_id, "recovery: claim tanpa dispatch, tidak pernah ada worker", utcnow(), run_id))
             self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
             self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
             # attempts was incremented by claim(); undo it: nothing executed.
@@ -636,11 +646,24 @@ class MissionStore:
                                answer=facts.answer, timed_out=facts.timed_out,
                                cancelled=facts.cancelled,
                                retry_policy=RetryPolicy(t["retry_policy"]))
+            # HOR-035: the store decides, using the persisted capture facts. An
+            # incomplete capture downgrades a SUCCESS to UNKNOWN; it never turns
+            # an UNKNOWN into SUCCESS.
+            if outcome is Outcome.SUCCESS and not facts.capture_complete:
+                outcome = Outcome.OUTCOME_UNKNOWN
+            error = facts.error
+            if not facts.capture_complete and not error:
+                error = (f"capture tidak lengkap: truncated={facts.capture_truncated} "
+                         f"errors={list(facts.capture_errors)}")
             self._con.execute(
                 "UPDATE runs SET status='EXITED', exit_code=?, agent_end=?, final_stop_reason=?, "
-                "result_ok=?, outcome=?, error=?, finished_at=? WHERE run_id=?",
+                "result_ok=?, outcome=?, error=?, capture_complete=?, capture_truncated=?, "
+                "capture_bytes=?, capture_errors=?, finished_at=? WHERE run_id=?",
                 (facts.exit_code, int(bool(facts.agent_end)), facts.final_stop_reason,
-                 int(outcome is Outcome.SUCCESS), outcome.value, facts.error, utcnow(), run_id))
+                 int(outcome is Outcome.SUCCESS), outcome.value, error,
+                 int(bool(facts.capture_complete)), int(bool(facts.capture_truncated)),
+                 int(facts.capture_bytes), json.dumps(list(facts.capture_errors)),
+                 utcnow(), run_id))
             self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
             self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
             cur = TaskState(t["status"])

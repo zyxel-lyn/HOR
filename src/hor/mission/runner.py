@@ -215,6 +215,12 @@ class MissionRunner:
                 # HOR-032: the baseline belongs to THIS attempt, taken at dispatch
                 # and persisted, so recovery reuses it instead of re-snapshotting
                 # the worker's own output.
+                if tid not in self._artifacts:
+                    # The trusted manifest also lives in the task row, so a mission
+                    # created through the CLI is verifiable without extra setup.
+                    default_artifact = str(Path(self.workspace) / f"{tid}.txt")
+                    self.register_artifact(tid, default_artifact,
+                                           expected_content=row["expected_content"] or None)
                 self._persist_manifest(claim)
                 try:
                     live = self.adapter.spawn(req)
@@ -266,11 +272,16 @@ class MissionRunner:
                     res.status = "BLOCKED"
                     res.reason = f"run id worker tidak cocok untuk {tid}"
                     break
+                capture = getattr(live, "capture_status", lambda: {"complete": True})()
                 self.store.mark_run_facts(
                     claim.run_id, claim.fencing_token,
                     RunFacts(exit_code=result.exit_code, agent_end=result.agent_end,
                              final_stop_reason=result.final_stop_reason, answer=result.answer,
-                             timed_out=timed_out))
+                             timed_out=timed_out,
+                             capture_complete=bool(capture.get("complete", True)),
+                             capture_truncated=bool(capture.get("truncated", False)),
+                             capture_bytes=int(capture.get("bytes", 0)),
+                             capture_errors=tuple(capture.get("errors", ()))))
                 res.runs.append({"task_id": tid, "run_id": claim.run_id, "worker_pid": live.pid,
                                  "worker_created_epoch_ms": live.created_ms,
                                  "exit_code": exit_code, "timed_out": timed_out,
@@ -278,7 +289,11 @@ class MissionRunner:
 
                 # 6. verification pipeline: persisted facts -> machine checks ->
                 #    independent adjudication -> atomic evidence attachment
-                if result.outcome is Outcome.SUCCESS:
+                # The task state after persisting the facts is authoritative: an
+                # incomplete capture leaves the task BLOCKED, so verification is
+                # never attempted for it.
+                task_state = self.store.get_task(tid)["status"]
+                if task_state == TaskState.VERIFYING.value:
                     self._verify(res, tid, claim)
                 elif result.outcome is Outcome.FAILED_RETRYABLE:
                     self._log(res, tid, "RUNNING", "READY")
@@ -361,9 +376,11 @@ class MissionRunner:
         self.baseline[tid] = sha if sha is not None else ""
         self._baseline_attempt[tid] = claim.attempt
         entry = {
+            "mission_id": claim.mission_id,
             "task_id": tid,
             "run_id": claim.run_id,
             "attempt": claim.attempt,
+            "fencing_token": claim.fencing_token,
             "artifact_path": art,
             "expected_content": self.expected.get(tid),
             "acceptance_policy": self.acceptance,
@@ -398,6 +415,14 @@ class MissionRunner:
                       attempt=run["attempt"], mission_id=run["mission_id"])
         self._verify(res, tid, claim)
 
+    def _reject(self, res: "RunnerResult", tid: str, reason: str) -> None:
+        """Record a verification refusal without ever raising past the runner."""
+        try:
+            self.store.task_to(tid, TaskState.PARTIAL, "runner", reason)
+            self._log(res, tid, "VERIFYING", "PARTIAL")
+        except Exception as e:  # noqa: BLE001
+            self._log(res, tid, "VERIFYING", f"PARTIAL ({reason}; transisi ditolak: {e})")
+
     def _verify(self, res: "RunnerResult", tid: str, claim: "Claim") -> None:
         """Run the real verification pipeline for one finished attempt.
 
@@ -410,8 +435,7 @@ class MissionRunner:
         artifact = self._artifact_for(tid)
         expected = self.expected.get(tid)
         if artifact is None or expected is None:
-            self.store.task_to(tid, TaskState.PARTIAL, "runner", "manifest/artefak tidak tersedia")
-            self._log(res, tid, "VERIFYING", "PARTIAL")
+            self._reject(res, tid, "manifest/artefak tidak tersedia")
             return
         # The manifest declares where the artifact belongs; a worker that wrote
         # somewhere else has not produced the expected artifact (HOR-020).
@@ -420,47 +444,66 @@ class MissionRunner:
         try:
             target.relative_to(workspace_root)
         except ValueError:
-            self.store.task_to(tid, TaskState.PARTIAL, "runner", "artefak di luar workspace")
-            self._log(res, tid, "VERIFYING", "PARTIAL")
+            self._reject(res, tid, "artefak di luar workspace")
             return
         run = self.store.get_run(claim.run_id)
-        # HOR-032: reuse the persisted baseline of THIS run; never snapshot again.
+        # HOR-036: the persisted manifest is authoritative. A new runner's own
+        # configuration must not silently replace what was declared at dispatch.
         manifest = self._load_manifest(claim.run_id)
-        baseline = manifest["baseline_sha256"] if manifest else self.baseline.get(tid)
-        if baseline == "":
-            baseline = None
+        if manifest is None:
+            self._reject(res, tid, "manifest persisten tidak ada: verifikasi ditolak")
+            return
+        if (manifest.get("mission_id") not in (None, run["mission_id"])
+                or manifest.get("task_id") != tid
+                or manifest.get("run_id") != claim.run_id
+                or manifest.get("attempt") != claim.attempt):
+            self._reject(res, tid, "manifest bertentangan dengan run: verifikasi ditolak")
+            return
+        if manifest.get("fencing_token") not in (None, claim.fencing_token):
+            self._reject(res, tid, "fencing token manifest tidak cocok: verifikasi ditolak")
+            return
+        expected_content = manifest.get("expected_content")
+        policy = manifest.get("acceptance_policy")
+        baseline = manifest.get("baseline_sha256") or None
+        manifest_artifact = manifest.get("artifact_path")
+        if not manifest_artifact:
+            self._reject(res, tid, "manifest tanpa artifact_path: verifikasi ditolak")
+            return
+        artifact = manifest_artifact
+        # Containment is checked on the MANIFEST path, before any read.
+        try:
+            Path(artifact).resolve().relative_to(Path(self.workspace).resolve())
+        except ValueError:
+            self._reject(res, tid, "artefak manifest di luar workspace: verifikasi ditolak")
+            return
         request = VerificationRequest(
             mission_id=run["mission_id"], task_id=tid, run_id=claim.run_id,
             workspace=self.workspace, run_task_id=run["task_id"],
             run_mission_id=run["mission_id"], run_status=run["status"],
             worker_identity=run["adapter"], artifact_path=artifact,
-            expected_content=expected,
+            expected_content=expected_content,
             baseline_sha256=baseline,
             already_accepted=tuple(self.store.accepted_hashes(tid)),
         )
         verdict = machine_verify(request)
         if not verdict.ok:
-            self.store.task_to(tid, TaskState.PARTIAL, "runner",
-                               "verifikasi mesin gagal: " + ",".join(verdict.failed()))
-            self._log(res, tid, "VERIFYING", "PARTIAL")
+            self._reject(res, tid, "verifikasi mesin gagal: " + ",".join(verdict.failed()))
             return
         content = Path(artifact).read_text(encoding="utf-8", errors="replace")
-        if self.acceptance is ACCEPTANCE_DETERMINISTIC:
+        if policy == ACCEPTANCE_DETERMINISTIC:
             # The mission declared that deterministic acceptance is enough.
             semantic_ok, reviewer, reason = True, "deterministic-acceptance-policy", "policy deterministik"
         elif self.reviewer is not None:
             raw = self.reviewer.adjudicate(request, content)
             if not (isinstance(raw, tuple) and len(raw) == 2
                     and isinstance(raw[0], bool) and isinstance(raw[1], str)):
-                self.store.task_to(tid, TaskState.PARTIAL, "runner", "hasil reviewer tidak valid")
-                self._log(res, tid, "VERIFYING", "PARTIAL")
+                self._reject(res, tid, "hasil reviewer tidak valid")
                 return
             semantic_ok, reason = raw
             reviewer = self.reviewer.identity
         else:
             # Needs adjudication that does not exist yet: wait, do not verify.
-            self.store.task_to(tid, TaskState.PARTIAL, "runner", "menunggu adjudikasi reviewer")
-            self._log(res, tid, "VERIFYING", "PARTIAL")
+            self._reject(res, tid, "menunggu adjudikasi reviewer")
             return
         self.store.verify_and_attach(
             tid, claim.run_id, claim.fencing_token,

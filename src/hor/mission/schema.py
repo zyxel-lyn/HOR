@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS missions (
     mission_id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace TEXT NOT NULL,
     status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     deadline_at TEXT, max_tasks INTEGER, tasks_done INTEGER NOT NULL DEFAULT 0,
-    reconciled_at TEXT, completed_at TEXT, note TEXT);
+    reconciled_at TEXT, completed_at TEXT, note TEXT,
+    runner_pid INTEGER, runner_created_ms INTEGER, report_path TEXT, report_sha256 TEXT);
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
@@ -41,8 +42,12 @@ CREATE TABLE IF NOT EXISTS runs (
     worker_pid INTEGER, worker_started_at TEXT, worker_created_epoch_ms INTEGER,
     fencing_token INTEGER NOT NULL, status TEXT NOT NULL, exit_code INTEGER,
     agent_end INTEGER, final_stop_reason TEXT, result_ok INTEGER, outcome TEXT,
-    answer_path TEXT, dispatch_attempted_at TEXT, error TEXT,
-    started_at TEXT NOT NULL, finished_at TEXT, UNIQUE (task_id, attempt));
+    answer_path TEXT, dispatch_attempted_at TEXT, error TEXT, attempt_original INTEGER,
+    capture_complete INTEGER, capture_truncated INTEGER, capture_bytes INTEGER,
+    capture_errors TEXT,
+    started_at TEXT NOT NULL, finished_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_runs_active_attempt ON runs(task_id, attempt)
+    WHERE status IN ('ACTIVE','DISPATCHED','WAITING','RUNNING');
 CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_runs_mission ON runs(mission_id);
 

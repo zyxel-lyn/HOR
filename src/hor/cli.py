@@ -90,76 +90,150 @@ class _NoAdapter:
         raise CliError("command ini tidak boleh menjalankan worker", EXIT_REFUSED)
 
 
-def _single_runner(mission_id: str) -> bool:
-    """A second runner for the same mission is refused (no duplicate runner)."""
-    lock = Path(os.environ.get("TMP", ".")) / "hor" / f"runner-{mission_id}.lock"
-    if lock.exists():
-        try:
-            pid = int(lock.read_text().strip() or 0)
-        except ValueError:
-            pid = 0
-        if pid and _pid_alive(pid):
-            return False
-        lock.unlink(missing_ok=True)
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
-    return True
+def _acquire_runner(store: MissionStore, mission_id: str) -> None:
+    """Persistent runner ownership, stored in the mission database itself.
+
+    A lock file in a temp directory does not stop a second runner started from a
+    different process or working directory; the database does.
+    """
+    from .adapters.base import process_identity
+    me = os.getpid()
+    created = process_identity(me)
+    with store.immediate():
+        row = store._con.execute("SELECT runner_pid, runner_created_ms FROM missions "
+                                "WHERE mission_id=?", (mission_id,)).fetchone()
+        if row is None:
+            raise CliError(f"mission tidak ditemukan: {mission_id}")
+        pid, created_ms = row["runner_pid"], row["runner_created_ms"]
+        if pid:
+            alive = False
+            if pid != me:
+                try:
+                    alive = abs(process_identity(pid) - (created_ms or 0)) <= 2000
+                except Exception:  # noqa: BLE001
+                    alive = False
+            else:
+                alive = True
+            if alive:
+                raise CliError(f"runner lain (pid {pid}) masih aktif untuk mission ini", EXIT_REFUSED)
+        store._con.execute("UPDATE missions SET runner_pid=?, runner_created_ms=? WHERE mission_id=?",
+                           (me, created, mission_id))
 
 
-def _pid_alive(pid: int) -> bool:
+def _release_runner(store: MissionStore, mission_id: str) -> None:
+    with store.immediate():
+        store._con.execute("UPDATE missions SET runner_pid=NULL, runner_created_ms=NULL "
+                           "WHERE mission_id=? AND runner_pid=?", (mission_id, os.getpid()))
+
+
+def _load_manifest_file(path: str) -> dict:
+    p = Path(path)
+    if not p.is_file():
+        raise CliError(f"manifest tidak ada: {p}")
     try:
-        from .adapters.base import process_identity
-        process_identity(pid)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise CliError(f"manifest bukan JSON valid: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
+        raise CliError("manifest harus object dengan kunci 'tasks' berupa list")
+    return data
 
 
-def _release_runner(mission_id: str) -> None:
-    lock = Path(os.environ.get("TMP", ".")) / "hor" / f"runner-{mission_id}.lock"
-    try:
-        if int(lock.read_text().strip() or 0) == os.getpid():
-            lock.unlink(missing_ok=True)
-    except (OSError, ValueError):
-        pass
+def _validate_tasks(tasks: list[dict]) -> list[dict]:
+    """Validate the task graph BEFORE anything is written."""
+    ids: set[str] = set()
+    for i, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            raise CliError(f"task #{i} bukan object")
+        for key in ("task_id", "instruction"):
+            if not task.get(key):
+                raise CliError(f"task #{i} tanpa {key}")
+        tid = task["task_id"]
+        if tid in ids:
+            raise CliError(f"task_id duplikat: {tid}")
+        ids.add(tid)
+        deps = task.get("deps") or []
+        if not isinstance(deps, list):
+            raise CliError(f"deps {tid} harus list")
+        if tid in deps:
+            raise CliError(f"task {tid} bergantung pada dirinya sendiri")
+    for task in tasks:
+        for d in task.get("deps") or []:
+            if d not in ids:
+                raise CliError(f"dependency tidak dikenal: {d} (task {task['task_id']})")
+    graph = {t["task_id"]: list(t.get("deps") or []) for t in tasks}
+    state: dict[str, int] = {}
+
+    def visit(n: str) -> None:
+        if state.get(n) == 1:
+            raise CliError(f"siklus dependency terdeteksi di {n}")
+        if state.get(n) == 2:
+            return
+        state[n] = 1
+        for d in graph[n]:
+            visit(d)
+        state[n] = 2
+
+    for n in graph:
+        visit(n)
+    return tasks
 
 
-# -------------------------------------------------------------------- commands
 def cmd_create(args) -> int:
     ws = Path(args.workspace).resolve()
     if not ws.is_dir():
         raise CliError(f"workspace tidak ada: {ws}")
+    tasks = _validate_tasks(_load_manifest_file(args.manifest)["tasks"]) if args.manifest else []
     store = _store(args)
     try:
         mid = store.create_mission(args.name, str(ws), max_tasks=args.max_tasks)
+        for i, task in enumerate(tasks):
+            store.add_task(mid, task["task_id"], task.get("title") or task["task_id"],
+                           task["instruction"], deps=task.get("deps") or [],
+                           manifest_pos=task.get("manifest_pos", i),
+                           max_attempts=task.get("max_attempts", 2),
+                           expected_content=task.get("expected_content"))
     finally:
         store.close()
-    _emit(args, f"mission dibuat: {mid}", {"mission_id": mid, "workspace": str(ws)})
+    _emit(args, f"mission dibuat: {mid}\n  task: {len(tasks)}",
+          {"mission_id": mid, "workspace": str(ws), "tasks": [t["task_id"] for t in tasks]})
     return EXIT_OK
 
 
-def cmd_start(args) -> int:
-    if not _single_runner(args.mission_id):
-        raise CliError(f"runner lain masih aktif untuk mission {args.mission_id}", EXIT_REFUSED)
+def _run_engine(args) -> int:
+    """start and resume: the same real engine, with persistent ownership."""
     store = _store(args)
     try:
         m = _mission(store, args.mission_id)
         if m["status"] in TERMINAL:
             raise CliError(f"mission sudah terminal: {m['status']}", EXIT_REFUSED)
-        r = _runner(store, m, args)
-        res = r.run(args.mission_id, max_tasks=args.max_tasks, deadline_s=args.deadline,
-                    task_timeout_s=args.task_timeout)
+        _acquire_runner(store, args.mission_id)
+        try:
+            r = _runner(store, m, args)
+            res = r.run(args.mission_id, max_tasks=args.max_tasks, deadline_s=args.deadline,
+                        task_timeout_s=args.task_timeout)
+        finally:
+            _release_runner(store, args.mission_id)
     finally:
-        _release_runner(args.mission_id)
         store.close()
-    _emit(args, f"status: {res.status}\n" + "\n".join(f"  {t}: {f} -> {o} ({s}s)"
-                                                       for t, f, o, s in res.transitions),
+    human = [f"status: {res.status}"]
+    if res.recovery_actions:
+        human += ["recovery:"] + [f"  {a}" for a in res.recovery_actions]
+    human += [f"  {t}: {f} -> {o} ({s}s)" for t, f, o, s in res.transitions]
+    _emit(args, "\n".join(human),
           {"status": res.status, "processed": res.processed, "reason": res.reason,
            "runs": res.runs, "report": res.report_path,
+           "recovery_actions": res.recovery_actions,
            "transitions": [{"task": t, "from": f, "to": o, "at_s": s} for t, f, o, s in res.transitions]})
     return EXIT_OK if res.status in ("COMPLETED", "BOUNDED", "PAUSED") else EXIT_REFUSED
+
+
+def cmd_start(args) -> int:
+    return _run_engine(args)
+
+
+def cmd_resume(args) -> int:
+    return _run_engine(args)
 
 
 def cmd_status(args) -> int:
@@ -187,10 +261,6 @@ def cmd_status(args) -> int:
 
 def cmd_pause(args) -> int:
     return _lifecycle(args, MissionState.PAUSED)
-
-
-def cmd_resume(args) -> int:
-    return _lifecycle(args, MissionState.RUNNING)
 
 
 def cmd_stop(args) -> int:
@@ -230,23 +300,42 @@ def _lifecycle(args, target: MissionState) -> int:
 
 
 def cmd_report(args) -> int:
-    """Print the durable report. Never launches a worker."""
+    """Print the durable report. Never launches a worker.
+
+    Checks identity and integrity against the persistent store, and records the
+    payload path and hash there so delivery can be retried later.
+    """
+    import hashlib
+
     store = _store(args)
     try:
         m = _mission(store, args.mission_id)
         ws = Path(m["workspace"])
-        path = ws / "evidence" / f"mission-report-{args.mission_id[:8]}.json"
+        path = Path(m["report_path"]) if m["report_path"] else \
+            ws / "evidence" / f"mission-report-{args.mission_id[:8]}.json"
         if not path.is_file():
             raise CliError(f"laporan belum ada: {path} (jalankan start/resume dulu)", EXIT_REFUSED)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        data = json.loads(raw)
+        stored = data.get("report_sha256")
+        payload = dict(data)
+        payload.pop("report_sha256", None)
+        actual = hashlib.sha256(json.dumps(payload, indent=2, default=str).encode("utf-8")).hexdigest()
+        if stored != actual:
+            raise CliError(f"laporan rusak: hash tersimpan {stored} != hitung {actual}", EXIT_REFUSED)
+        if data.get("mission", {}).get("mission_id") != args.mission_id:
+            raise CliError("laporan milik mission lain: identitas tidak cocok", EXIT_REFUSED)
+        with store.immediate():
+            store._con.execute("UPDATE missions SET report_path=?, report_sha256=? WHERE mission_id=?",
+                               (str(path), actual, args.mission_id))
     finally:
         store.close()
     if args.json:
         print(json.dumps(data, indent=2, default=str))
     else:
         print(f"laporan: {path}")
-        print(f"  mission : {data['mission']['mission_id']}  {data['mission']['status']}")
-        print(f"  hash    : {data.get('report_sha256')}")
+        print(f"  mission : {args.mission_id}  {data['mission']['status']}")
+        print(f"  hash    : {actual} (terverifikasi)")
         for t in data["tasks"]:
             print(f"  - {t['task_id']:<6} {t['status']:<10} attempt {t['attempts']}/{t['max_attempts']}")
         for r in data["runs"]:
@@ -344,6 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", required=True)
     sp.add_argument("--workspace", required=True)
     sp.add_argument("--max-tasks", type=int, default=None)
+    sp.add_argument("--manifest", default=None, help="JSON: {\"tasks\": [...]} divalidasi sebelum ditulis")
     common(sp, need_mission=False)
     sp.set_defaults(func=cmd_create)
 

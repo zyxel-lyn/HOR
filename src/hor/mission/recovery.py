@@ -152,15 +152,14 @@ def apply_recovery(store, plan: RecoveryPlan, actor: str = "recovery") -> list[s
     actions: list[str] = []
     for v in plan.verdicts:
         if v.verdict == REARM_SAFE:
-            # No worker was ever spawned for this run, so ending it cannot orphan one.
+            # HOR-033: use the dedicated rearm operation, never finish_run - an
+            # execution that never happened must not be recorded as one.
             try:
-                store.finish_run(v.run_id, store.get_run(v.run_id)["fencing_token"],
-                                 __import__("hor.mission.store", fromlist=["RunFacts"]).RunFacts(
-                                     exit_code=None, agent_end=False, final_stop_reason=None,
-                                     error="recovery: claim tanpa dispatch, tidak ada worker"))
-                actions.append(f"{v.task_id}: run {v.run_id[:8]} ditutup sebagai belum pernah dispatch")
+                target = store.rearm_undispatched(v.run_id, actor=actor)
+                actions.append(f"{v.task_id}: run {v.run_id[:8]} di-rearm ke {target} "
+                               "(belum pernah dispatch, attempt tidak dihitung)")
             except StoreError as e:
-                actions.append(f"{v.task_id}: GAGAL menutup run {v.run_id[:8]}: {e}")
+                actions.append(f"{v.task_id}: GAGAL rearm run {v.run_id[:8]}: {e}")
         elif v.verdict in (BLOCKED, FACTS_UNKNOWN):
             actions.append(f"{v.task_id}: run {v.run_id[:8]} BLOCKED ({v.reason}) - tidak diulang otomatis")
         elif v.verdict == OWNER_DECIDES:

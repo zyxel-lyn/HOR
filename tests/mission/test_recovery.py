@@ -167,11 +167,14 @@ class RecoverySafety(MatrixBase):
         self.assertIn("BLOCKED", actions[0])
 
     def test_rearm_safe_run_is_closed(self):
+        """WP-09/HOR-033: a never-dispatched claim is rearmed, not finished."""
         c = self.claimed()
-        actions = apply_recovery(self.store, self.plan())
+        apply_recovery(self.store, self.plan())
         run = self.store.get_run(c.run_id)
-        self.assertEqual(run["status"], "EXITED")
-        self.assertIn("belum pernah dispatch", actions[0])
+        self.assertEqual(run["status"], "ABORTED")
+        self.assertEqual(run["attempt_original"], 1)
+        self.assertIsNone(run["exit_code"], "tidak boleh ada phantom execution")
+        self.assertEqual(self.store.get_task("A")["attempts"], 0)
 
     def test_unknown_pid_never_kills_anything(self):
         """Recovery must not act on a PID it cannot confirm."""

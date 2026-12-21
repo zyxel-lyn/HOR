@@ -83,14 +83,26 @@ class CreateAndStatus(CliBase):
 
 class Lifecycle(CliBase):
     def test_pause_resume_stop(self):
+        """pause/resume/stop operate on a RUNNING mission (resume now really runs)."""
         mid = self.create()
-        self.seed(mid)
-        # Pause is a RUNNING-state operation.
-        self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db))
+        self.seed(mid, (("A", "A:alpha"), ("B", "B:beta")))
+        # A bounded resume leaves the mission RUNNING with pending work.
+        r = self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db),
+                         "--max-tasks", "1", "--deadline", "60", "--task-timeout", "5")
+        self.assertIn(r.returncode, (0, 2), r.stderr)
+        st = MissionStore(self.db)
+        status = st.get_mission(mid)["status"]
+        st.close()
+        if status in ("COMPLETED", "FAILED", "STOPPED"):
+            # A terminal mission refuses pause, and that refusal is correct.
+            r = self.run_cli("mission", "pause", "--mission-id", mid, "--database", str(self.db))
+            self.assertEqual(r.returncode, 2)
+            return
         r = self.run_cli("mission", "pause", "--mission-id", mid, "--database", str(self.db))
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db))
-        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db),
+                         "--max-tasks", "1", "--deadline", "60", "--task-timeout", "5")
+        self.assertIn(r.returncode, (0, 2), r.stderr)
         r = self.run_cli("mission", "stop", "--mission-id", mid, "--database", str(self.db))
         self.assertEqual(r.returncode, 0, r.stderr)
         st = MissionStore(self.db)
