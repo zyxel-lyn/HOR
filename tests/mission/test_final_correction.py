@@ -372,6 +372,39 @@ class Hor043OwnerAcceptance(unittest.TestCase):
                             "1. Tulis A.txt berisi: A:alpha\n")
         self.assertTrue(plan.ok, plan.errors)
 
+    def test_conflict_is_refused_for_every_literal_form(self):
+        """Planner: with and without a separator, and a backtick literal."""
+        for directive in ("1. Tulis A.txt berisi: A:alpha\n",
+                          "1. Tulis A.txt berisi A:alpha\n",
+                          "1. Tulis A.txt berisi: `A:alpha`\n",
+                          "1. Tulis A.txt berisi `A:alpha`\n"):
+            with self.subTest(directive=directive):
+                plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:WRONG",
+                                      "deps": [], "expected_content": "A:WRONG"}], directive)
+                self.assertFalse(plan.ok, f"konflik tidak ditolak untuk {directive!r}")
+
+    def test_owner_literal_is_parsed_identically_in_every_form(self):
+        from hor.mission.directive import owner_acceptance
+        for directive in ("1. Tulis A.txt berisi: A:alpha\n",
+                          "1. Tulis A.txt berisi A:alpha\n",
+                          "1. Tulis A.txt berisi: `A:alpha`\n",
+                          "1. Tulis A.txt berisi `A:alpha`\n"):
+            self.assertEqual(owner_acceptance(directive), {"A": "A:alpha"}, directive)
+
+    def test_unreadable_literal_is_refused_before_dispatch(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt", "deps": [],
+                              "expected_content": "A:apa"}],
+                            "1. Tulis A.txt berisi kalimat panjang tanpa titik dua\n")
+        self.assertFalse(plan.ok)
+
+    def test_parse_literal_forms(self):
+        from hor.mission.directive import parse_literal
+        self.assertEqual(parse_literal("Tulis A.txt berisi: A:alpha"), ("ok", "A:alpha"))
+        self.assertEqual(parse_literal("Tulis A.txt berisi A:alpha"), ("ok", "A:alpha"))
+        self.assertEqual(parse_literal("Tulis A.txt berisi: `A:alpha`"), ("ok", "A:alpha"))
+        self.assertEqual(parse_literal("Tulis A.txt sekarang")[0], "absent")
+        self.assertEqual(parse_literal("Tulis A.txt berisi banyak hal rumit")[0], "unsupported")
+
     def test_contradictory_owner_criteria_are_refused(self):
         plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt", "deps": [],
                               "expected_content": "A:satu"}],

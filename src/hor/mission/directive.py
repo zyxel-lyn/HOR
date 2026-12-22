@@ -225,6 +225,27 @@ def _tokens(s: str) -> set[str]:
 _REA_WORDS = re.compile(r"\b(rea|inspect|inspeksi|periksa)\b", re.IGNORECASE)
 
 
+def parse_literal(text: str) -> tuple[str, str | None]:
+    """Baca kriteria acceptance literal dari satu requirement.
+
+    Mengembalikan ('ok', nilai), ('unsupported', None) bila ada kata
+    'berisi'/'contains'/'isi' tetapi literalnya tidak dapat dibaca aman,
+    atau ('absent', None) bila memang tidak ada kriteria.
+    """
+    m = re.search(r"(?:berisi|contains|isi)\s*[:=]?\s*[`'\"]([^`'\"]+)[`'\"]", text, re.IGNORECASE)
+    if m:
+        return ("ok", m.group(1).strip())
+    m = _CONTENT.search(text)
+    if m:
+        return ("ok", m.group("content").strip().rstrip(".,;"))
+    if re.search(r"\b(?:berisi|contains|isi)\b", text, re.IGNORECASE):
+        m2 = re.search(r"(?:berisi|contains|isi)\s+(\S+)\s*$", text, re.IGNORECASE)
+        if m2 and re.fullmatch(r"[\w.\-/]+:[\w.\-/]+", m2.group(1)):
+            return ("ok", m2.group(1))
+        return ("unsupported", None)
+    return ("absent", None)
+
+
 def owner_acceptance(directive: str) -> dict[str, str]:
     """Literal acceptance criteria the Owner wrote, per artifact.
 
@@ -234,13 +255,14 @@ def owner_acceptance(directive: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for text in original_requirements(directive):
         stem = _artifact_of(text)
-        m = _CONTENT.search(text)
-        if stem and m:
-            value = m.group("content").strip().rstrip(".,;")
+        form, value = parse_literal(text)
+        if stem and form == "ok":
             if stem in out and out[stem] != value:
                 out[stem] = ""          # contradictory Owner criteria: unusable
             else:
                 out[stem] = value
+        elif stem and form == "unsupported":
+            out[stem] = ""              # unreadable Owner criteria: unusable
     return out
 
 

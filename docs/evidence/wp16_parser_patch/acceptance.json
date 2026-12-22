@@ -1,0 +1,66 @@
+{
+  "work_package": "HOR-043 parser micro-patch (literal forms)",
+  "baseline": "10902543a3cc362a900821230909a78b17510784",
+  "branch": "feature/hor-v0.2-mission-engine",
+  "counterexample_before": {
+    "berisi: A:alpha": "konflik ditolak",
+    "berisi A:alpha": "konflik DITERIMA (bug)",
+    "berisi: `A:alpha`": "konflik ditolak"
+  },
+  "after": {
+    "dengan separator": {
+      "parse": "ok",
+      "owner": "A:alpha",
+      "konflik_ditolak": true
+    },
+    "tanpa separator": {
+      "parse": "ok",
+      "owner": "A:alpha",
+      "konflik_ditolak": true
+    },
+    "backtick": {
+      "parse": "ok",
+      "owner": "A:alpha",
+      "konflik_ditolak": true
+    },
+    "tanpa separator + backtick": {
+      "parse": "ok",
+      "owner": "A:alpha",
+      "konflik_ditolak": true
+    },
+    "prosa tidak terbaca": {
+      "parse": "unsupported",
+      "owner": "",
+      "konflik_ditolak": true
+    }
+  },
+  "parser_location": "src/hor/mission/directive.py (parse_literal, di atas owner_acceptance)",
+  "delegation": {
+    "agent": "OMP",
+    "model": "hrt/deepseek-v4.1-flash-1214",
+    "exit": 0,
+    "agent_end": true,
+    "stop": "stop",
+    "brief": "docs/wp16_micro_patch_task.md",
+    "hermes_review": "git diff diverifikasi: hanya directive.py, 25 insertions 3 deletions, sesuai brief"
+  },
+  "regression_tests": [
+    "test_conflict_is_refused_for_every_literal_form",
+    "test_owner_literal_is_parsed_identically_in_every_form",
+    "test_unreadable_literal_is_refused_before_dispatch",
+    "test_parse_literal_forms"
+  ],
+  "suite": {
+    "command": "python -m unittest discover -s tests -t .",
+    "tests": 370,
+    "result": "OK (skipped=1)",
+    "exit": 0
+  },
+  "commit_under_test": "10902543a3cc362a900821230909a78b17510784",
+  "untouched": [
+    "main",
+    "BNB",
+    "ACL/AC6",
+    "arsitektur"
+  ]
+}
