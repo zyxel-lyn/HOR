@@ -135,9 +135,12 @@ class MissionRunner:
             res.status = "COMPLETED"
             res.report_path = self._write_report(res)
             return res
+        elif MissionState(m["status"]) in (MissionState.PAUSED, MissionState.BLOCKED):
+            self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "resume dari " + m["status"])
+            # lanjutkan eksekusi (jangan return di sini)
         elif MissionState(m["status"]) is not MissionState.RUNNING:
             res.status = m["status"]
-            res.reason = f"mission tidak RUNNING: {m['status']}"
+            res.reason = "mission tidak RUNNING: " + m["status"]
             return res
 
         if recover:

@@ -412,6 +412,24 @@ def cmd_stop(args) -> int:
     return _lifecycle(args, MissionState.STOPPED)
 
 
+def cmd_resolve(args) -> int:
+    """Keputusan pemilik atas satu run yang sudah EXITED (rearm/cancel/accept-partial).
+
+    Bukan retry otomatis: pemilik harus menyebut task, run, keputusan dan alasan.
+    Store menolak bila run bukan run aktif, worker masih hidup, atau mission terminal.
+    """
+    store = _store(args)
+    try:
+        status = store.resolve_task(args.mission_id, args.task_id, args.run_id,
+                                    args.decision, args.reason)
+    finally:
+        store.close()
+    _emit(args, f"task {args.task_id} -> {status} (keputusan owner: {args.decision})",
+          {"mission_id": args.mission_id, "task_id": args.task_id,
+           "run_id": args.run_id, "decision": args.decision, "status": status})
+    return EXIT_OK
+
+
 def _lifecycle(args, target: MissionState) -> int:
     store = _store(args)
     try:
@@ -459,6 +477,12 @@ def cmd_report(args) -> int:
         path = Path(m["report_path"]) if m["report_path"] else \
             ws / "evidence" / f"mission-report-{args.mission_id[:8]}.json"
         if not path.is_file():
+            # Mission terminal yang gagal tidak akan pernah punya laporan final:
+            # menyarankan "start/resume" untuk mission itu adalah pesan yang salah.
+            if MissionState(m["status"]).value in TERMINAL:
+                raise CliError(
+                    f"mission {m['status']}: tidak ada laporan final. "
+                    f"periksa dengan: mission status / mission inspect", EXIT_REFUSED)
             raise CliError(f"laporan belum ada: {path} (jalankan start/resume dulu)", EXIT_REFUSED)
         raw = path.read_bytes()
         data = json.loads(raw)
@@ -607,6 +631,15 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--task-timeout", type=int, default=300)
             sp.add_argument("--model", default=None, help="provider/model eksplisit")
         sp.set_defaults(func=fn)
+
+    # Keputusan pemilik atas satu run yang EXITED (bukan retry otomatis).
+    rv = msub.add_parser("resolve", help="owner: rearm/cancel/accept-partial satu run EXITED")
+    common(rv)
+    rv.add_argument("--task-id", required=True)
+    rv.add_argument("--run-id", required=True)
+    rv.add_argument("--decision", required=True, choices=["rearm", "cancel", "accept-partial"])
+    rv.add_argument("--reason", required=True)
+    rv.set_defaults(func=cmd_resolve)
 
     doc = sub.add_parser("doctor", help="periksa kesiapan environment")
     doc.add_argument("--database", required=True)

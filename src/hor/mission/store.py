@@ -790,6 +790,74 @@ class MissionStore:
                            artifact_sha256=artifact_sha256, finished_at=utcnow())
             return TaskState.VERIFIED.value
 
+    # -------------------------------------------------- owner resolution
+    def resolve_task(self, mission_id: str, task_id: str, run_id: str,
+                     decision: str, reason: str, actor: str = "owner") -> str:
+        """Owner adjudication of one EXITED run: rearm, cancel or accept-partial.
+
+        Only the task's CURRENT run may be resolved: an older, fenced-out run
+        is refused. ``rearm`` keeps attempts and evidence (the attempt really
+        happened), clears the task's ``finished_at`` and closes the run as
+        CANCELLED with the owner's reason. The owner targets are not in the
+        automatic transition table (VERIFYING -> CANCELLED, for instance, is
+        not legal there), so the task row is written directly with the same
+        fields :meth:`_set_task` writes, and one resolution event records why.
+        """
+        if not reason or not reason.strip():
+            raise StoreError("resolusi owner butuh alasan eksplisit")
+        with self.immediate():
+            m = self.get_mission(mission_id)
+            cur_mission = MissionState(m["status"])
+            if cur_mission in _MISSION_TERMINAL:
+                raise StoreError(f"mission sudah terminal: {cur_mission.value}")
+            t = self.get_task(task_id)
+            if t["mission_id"] != mission_id:
+                raise StoreError(f"task {task_id} bukan milik mission {mission_id}")
+            r = self.get_run(run_id)
+            if r["task_id"] != task_id:
+                raise StoreError(f"run {run_id} milik task {r['task_id']}, bukan {task_id}")
+            if r["status"] != EXITED:
+                raise StoreError(f"run {run_id} belum EXITED: status {r['status']}")
+            counter = self._con.execute(
+                "SELECT last_token FROM fencing_counters WHERE task_id=?",
+                (task_id,)).fetchone()
+            current = counter["last_token"] if counter else None
+            if current is None or int(r["fencing_token"]) != int(current):
+                raise StoreError(
+                    f"run {run_id} bukan run aktif (token {r['fencing_token']} != {current})")
+            lease = self._con.execute(
+                "SELECT * FROM leases WHERE task_id=?", (task_id,)).fetchone()
+            if lease is not None and (lease["run_id"] != run_id
+                                     or int(lease["fencing_token"]) != int(r["fencing_token"])):
+                raise StoreError(
+                    f"lease task {task_id} milik run {lease['run_id']}, bukan {run_id}")
+            if decision not in ("rearm", "cancel", "accept-partial"):
+                raise StoreError(
+                    f"keputusan tidak sah: {decision!r} (rearm|cancel|accept-partial)")
+            frm = TaskState(t["status"])
+            now = utcnow()
+            if decision == "rearm":
+                self._con.execute("UPDATE runs SET status='CANCELLED', error=? WHERE run_id=?",
+                                  ("owner rearm: " + reason, run_id))
+                self._con.execute(
+                    "UPDATE tasks SET status=?, finished_at=NULL, updated_at=? WHERE task_id=?",
+                    (TaskState.READY.value, now, task_id))
+                to = TaskState.READY
+            elif decision == "cancel":
+                self._con.execute(
+                    "UPDATE tasks SET status=?, finished_at=?, updated_at=? WHERE task_id=?",
+                    (TaskState.CANCELLED.value, now, now, task_id))
+                to = TaskState.CANCELLED
+            else:
+                self._con.execute(
+                    "UPDATE tasks SET status=?, finished_at=?, updated_at=? WHERE task_id=?",
+                    (TaskState.PARTIAL.value, now, now, task_id))
+                to = TaskState.PARTIAL
+            self._event("resolution", actor, mission_id=mission_id, task_id=task_id,
+                        run_id=run_id, frm=frm, to=to,
+                        detail=f"decision={decision} run_id={run_id} reason={reason}")
+            return to.value
+
     # ------------------------------------------------------------ evidence
     def add_evidence(self, run_id: str, token: int, kind: str, path: str,
                      sha256: str, source: str, note: str | None = None) -> str:
