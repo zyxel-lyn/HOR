@@ -428,42 +428,70 @@ class MissionRunner:
 
     def _inspection_problem(self, inspection, tid: str, artifact: str,
                             claim: "Claim", verdict) -> str | None:
-        """Why this inspection cannot support VERIFIED (None when it can)."""
+        """Why this inspection cannot support VERIFIED (None when it can).
+
+        Every required identity is REQUIRED: a missing field is a refusal, not a
+        field that is skipped. Nothing is invented on REA's behalf.
+        """
+        import hashlib
+        import re
+
         if not isinstance(inspection, dict):
             return "bukan object"
-        if not inspection.get("evidence_id"):
-            return "evidence_id kosong"
-        result = str(inspection.get("inspection_result") or "").lower()
+        required = ("evidence_id", "inspection_result", "task_id", "mission_id", "run_id",
+                    "fencing_token", "inspector", "operation", "subject_path", "subject_sha256")
+        missing = [f for f in required if inspection.get(f) in (None, "")]
+        if missing:
+            return f"field wajib hilang: {','.join(missing)}"
+        result = str(inspection["inspection_result"]).lower()
         if result not in ("ok", "success", "passed", "complete", "complete-within-view"):
-            return f"hasil inspeksi bukan keberhasilan ({result or 'kosong'})"
-        if inspection.get("task_id") != tid:
-            return f"task_id tidak cocok ({inspection.get('task_id')!r} != {tid!r})"
+            return f"hasil inspeksi bukan keberhasilan ({result})"
+        if inspection["inspector"] != "rea":
+            return f"inspector bukan rea ({inspection['inspector']!r})"
+        if str(inspection["operation"]) != "inspect_artifact":
+            return f"operation bukan inspect_artifact ({inspection['operation']!r})"
+        if inspection["task_id"] != tid:
+            return f"task_id tidak cocok ({inspection['task_id']!r} != {tid!r})"
         for field, want in (("mission_id", claim.mission_id), ("run_id", claim.run_id),
                             ("fencing_token", claim.fencing_token)):
-            if inspection.get(field) is not None and str(inspection.get(field)) != str(want):
-                return f"{field} tidak cocok"
-        sha = inspection.get("subject_sha256")
-        if not isinstance(sha, str) or len(sha) != 64:
-            return "subject_sha256 tidak lengkap (tidak diisi otomatis dari artefak)"
+            if str(inspection[field]) != str(want):
+                return f"{field} tidak cocok ({inspection[field]!r} != {want!r})"
+        sha = inspection["subject_sha256"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            return "subject_sha256 bukan SHA-256 heksadesimal 64 karakter"
         known = {verdict.artifact_sha256} | set(self.store.accepted_hashes(tid))
-        if sha in known:
+        if sha.lower() in known:
             return "subject hash sama dengan artefak/hash yang sudah diterima: evidence stale atau reused"
-        subject = str(inspection.get("subject_path") or "")
-        if subject:
-            try:
-                Path(subject).resolve().relative_to(Path(self.workspace).resolve())
-            except ValueError:
-                return "subject di luar workspace"
-            ev_root = Path(self.evidence_dir).resolve()
-            try:
-                Path(subject).resolve().relative_to(ev_root)
-                raised = True
-            except ValueError:
-                raised = False
-            if raised:
-                return "subject berada di folder evidence, bukan artefak target"
-            if Path(subject).resolve() == Path(artifact).resolve():
-                return "subject adalah artefak task itu sendiri, bukan pemeriksaan independen"
+        subject = Path(str(inspection["subject_path"]))
+        try:
+            subject.resolve().relative_to(Path(self.workspace).resolve())
+        except ValueError:
+            return "subject di luar workspace"
+        ev_root = Path(self.evidence_dir).resolve()
+        try:
+            subject.resolve().relative_to(ev_root)
+            return "subject berada di folder evidence, bukan artefak target"
+        except ValueError:
+            pass
+        if subject.resolve() == Path(artifact).resolve():
+            return "subject adalah artefak task itu sendiri, bukan pemeriksaan independen"
+        # Membership: the subject manifest must contain exactly this artifact.
+        manifest_file = subject / "MANIFEST.json"
+        if not manifest_file.is_file():
+            return "subject tanpa MANIFEST.json: keanggotaan tidak dapat dibuktikan"
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return "MANIFEST.json tidak valid"
+        members = manifest.get("members") or []
+        artifact_sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
+        hashes = {m.get("sha256") for m in members if isinstance(m, dict)}
+        if artifact_sha not in hashes:
+            return "artefak tidak ada di dalam subject manifest (keanggotaan tidak terbukti)"
+        if manifest.get("run_id") not in (None, claim.run_id):
+            return "manifest subject milik run lain"
+        if manifest.get("artifact_sha256") not in (None, artifact_sha):
+            return "hash artefak di manifest berbeda dengan artefak sekarang"
         return None
 
     def _reject(self, res: "RunnerResult", tid: str, reason: str) -> None:
@@ -550,7 +578,10 @@ class MissionRunner:
                 self._reject(res, tid, "manifest mewajibkan REA tetapi inspector tidak tersedia")
                 return
             try:
-                inspection = self.inspector(tid, artifact)
+                context = {"run_id": claim.run_id, "mission_id": claim.mission_id,
+                           "task_id": tid, "fencing_token": claim.fencing_token,
+                           "attempt": claim.attempt}
+                inspection = self.inspector(tid, artifact, context)
             except Exception as e:  # noqa: BLE001
                 self._reject(res, tid, f"REA gagal: {str(e)[:160]}")
                 return

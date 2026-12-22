@@ -91,10 +91,15 @@ def _rea_inspector(store: MissionStore, mission_id: str, ws: Path):
 
     from .adapters.rea import ReaAdapter
 
-    def snapshot_dir(artifact: str) -> tuple[str, str]:
-        """A directory holding the artifact plus a membership manifest."""
-        art = Path(artifact)
-        snap = Path(ws) / "evidence" / "subjects" / art.stem
+    def snapshot_dir(artifact: str, run_id: str) -> tuple[str, str, str]:
+        """A per-run subject directory holding exactly the artifact.
+
+        It lives under the workspace (never inside the evidence root, which the
+        runner refuses by design), and its manifest records the artifact that
+        REA actually inspected, so membership can be verified afterwards.
+        """
+        art = Path(artifact).resolve()
+        snap = Path(ws) / ".hor_subjects" / run_id / art.stem
         if snap.is_dir():
             import shutil
             shutil.rmtree(snap)
@@ -104,15 +109,19 @@ def _rea_inspector(store: MissionStore, mission_id: str, ws: Path):
         members = []
         for f in sorted(snap.rglob("*")):
             if f.is_file():
-                members.append({"path": str(f.relative_to(snap)).replace("\\", "/"),
+                members.append({"path": f.relative_to(snap).as_posix(),
                                 "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
                                 "bytes": f.stat().st_size})
-        (snap / "MANIFEST.json").write_text(json.dumps({"members": members}, indent=2), encoding="utf-8")
+        manifest = {"artifact_path": str(art), "artifact_sha256": members[0]["sha256"] if members else None,
+                    "run_id": run_id, "task_stem": art.stem, "members": members}
+        (snap / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         digest = hashlib.sha256("".join(m["path"] + m["sha256"] for m in members).encode()).hexdigest()
-        return str(snap), digest
+        return str(snap), digest, str(art)
 
-    def inspect(task_id: str, artifact: str) -> dict:
-        subject_dir, membership_digest = snapshot_dir(artifact)
+    def inspect(task_id: str, artifact: str, context: dict | None = None) -> dict:
+        context = context or {}
+        run_id = context.get("run_id") or "run"
+        subject_dir, membership_digest, artifact_path = snapshot_dir(artifact, run_id)
         rea = ReaAdapter()
         res = rea.call_tool("inspect_artifact", {"path": subject_dir}, timeout=240)
         content = (res.get("content") or [{}])[0]
@@ -126,11 +135,14 @@ def _rea_inspector(store: MissionStore, mission_id: str, ws: Path):
             "evidence_id": data.get("evidence_id"),
             "inspection_result": "ok",
             "task_id": task_id,
-            "mission_id": mission_id,
+            "mission_id": context.get("mission_id") or mission_id,
+            "run_id": run_id,
+            "fencing_token": context.get("fencing_token"),
             "operation": data.get("operation"),
             "inspector": "rea",
             "subject_path": subject_dir,
             "subject_sha256": identity.get("sha256"),
+            "artifact_path": artifact_path,
             "membership_digest": membership_digest,
             "coverage": coverage,
         }

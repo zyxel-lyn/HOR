@@ -222,23 +222,42 @@ def _tokens(s: str) -> set[str]:
     return {w for w in re.split(r"[^\w:]+", s.lower()) if w}
 
 
-def _match_task(text: str, tasks: list[PlannedTask]) -> PlannedTask | None:
-    """Map one original requirement to the Hermes task that implements it.
+_REA_WORDS = re.compile(r"\b(rea|inspect|inspeksi|periksa)\b", re.IGNORECASE)
 
-    A match needs a shared artifact token (the file name stem) or strong token
-    overlap, so a one-task answer cannot be mapped to two requirements.
+
+def _owner_requires_rea(directive: str, task_id: str) -> bool:
+    """An Owner requirement for REA is not Hermes's to drop.
+
+    If the directive asks for REA inspection of the task's artifact, the
+    inspection stays required even when Hermes answers needs_rea=false.
     """
-    want = _tokens(text)
-    stems = {Path(w).stem.lower() for w in want if "." in w}
-    best, best_score = None, 0.0
-    for task in tasks:
-        have = _tokens(task.instruction) | _tokens(task.task_id)
-        score = len(want & have) / max(1, len(want | have))
-        if stems & {task.task_id.lower(), *_tokens(task.instruction)}:
-            score += 0.5
-        if score > best_score:
-            best, best_score = task, score
-    return best if best_score >= 0.34 else None
+    for text in original_requirements(directive):
+        if _artifact_of(text) == task_id and _REA_WORDS.search(text):
+            return True
+    return False
+
+
+def _artifact_of(text: str) -> str | None:
+    m = _FILE.search(text)
+    return Path(m.group("name")).stem.upper() if m else None
+
+
+def _match_tasks(text: str, tasks: list[PlannedTask]) -> tuple[list[PlannedTask], str]:
+    """Which tasks implement one original requirement.
+
+    Not text similarity: the requirement's artifact must be the task's own
+    artifact, and any task that also reads that artifact as a dependency is
+    included only when it explicitly consumes it. Returns (tasks, problem).
+    """
+    stem = _artifact_of(text)
+    if stem is None:
+        return [], "requirement tanpa artefak yang dapat dipetakan"
+    own = [t for t in tasks if t.task_id == stem]
+    if not own:
+        return [], f"tidak ada task untuk artefak {stem}"
+    if len(own) > 1:
+        return [], f"mapping ambigu: {len(own)} task untuk artefak {stem}"
+    return own, ""
 
 
 def original_requirements(text: str) -> list[str]:
@@ -253,8 +272,16 @@ def original_requirements(text: str) -> list[str]:
         m = _ITEM.match(line)
         if m:
             items.append(m.group("text").strip())
-    if not items:
-        items = [b.strip() for b in text.split("\n\n") if b.strip() and not b.strip().startswith("#")]
+    # Prose requirements must not vanish just because the directive also has a
+    # numbered list: every substantive paragraph outside the list is kept.
+    listed = {i.lower() for i in items}
+    for block in text.split("\n\n"):
+        b = " ".join(block.split())
+        if not b or b.startswith("#") or _ITEM.match(b) or b.lower() in listed:
+            continue
+        if any(b.lower() in i.lower() for i in listed):
+            continue
+        items.append(b)
     return items
 
 
@@ -301,7 +328,8 @@ def validate_hermes_compilation(compilation: HermesCompilation, artifact_dir: st
             task_id=tid, instruction=instruction.strip(), deps=tuple(deps),
             expected_content=expected,
             artifact=str(Path(artifact_dir) / f"{tid}.txt"),
-            inspector="rea" if task.get("needs_rea") else None))
+            inspector="rea" if (task.get("needs_rea")
+                                or _owner_requires_rea(directive, tid)) else None))
 
     # dependency graph
     for task in plan.tasks:
@@ -335,24 +363,33 @@ def validate_hermes_compilation(compilation: HermesCompilation, artifact_dir: st
 
     # requirement coverage reconciliation
     originals = original_requirements(directive) if directive else []
-    mapped: set[int] = set()
+    claims: dict[str, list[int]] = {}
     for k, text in enumerate(originals, 1):
-        req = Requirement(f"R-{k:02d}", text, False, index=k)
-        match = _match_task(text, plan.tasks)
-        if match is not None and k not in mapped:
-            mapped.add(k)
-            plan.requirements.append(Requirement(req.req_id, text, True, index=k,
-                                                 mapped_task=match.task_id))
-        else:
-            plan.requirements.append(Requirement(
-                req.req_id, text, False, index=k,
-                reason="requirement tidak terpetakan ke task hasil kompilasi Hermes"))
+        matched, problem = _match_tasks(text, plan.tasks)
+        if matched:
+            claims.setdefault(matched[0].task_id, []).append(k)
+        plan.requirements.append(Requirement(
+            f"R-{k:02d}", text, bool(matched), reason=problem, index=k,
+            mapped_task=matched[0].task_id if matched else None))
+    # One task may satisfy several requirements ONLY when each mapping is
+    # explicit (the requirement names that task's artifact). A task claimed by
+    # requirements with different artifacts is a guess, so all of them fail.
+    for task_id, ks in claims.items():
+        if len(ks) > 1:
+            stems = {_artifact_of(originals[k - 1]) for k in ks}
+            if len(stems) > 1:
+                for k in ks:
+                    r = plan.requirements[k - 1]
+                    plan.requirements[k - 1] = Requirement(
+                        r.req_id, r.text, False, index=k,
+                        reason=f"mapping ambigu: task {task_id} diklaim beberapa artefak {sorted(stems)}")
+
     for item in compilation.unresolved:
         plan.requirements.append(Requirement(
             f"U-{len(plan.requirements)+1}", str(item), False,
             reason="Hermes tidak dapat memahami item ini"))
-    unmapped_tasks = [t.task_id for t in plan.tasks
-                      if originals and not any(_match_task(o, [t]) for o in originals)]
+    mapped_ids = {r.mapped_task for r in plan.requirements if r.resolved}
+    unmapped_tasks = [t.task_id for t in plan.tasks if originals and t.task_id not in mapped_ids]
     if unmapped_tasks:
         plan.requirements.append(Requirement(
             "X-01", f"task tanpa requirement asal: {unmapped_tasks}", False,

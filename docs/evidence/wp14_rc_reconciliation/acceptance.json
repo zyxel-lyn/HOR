@@ -1,0 +1,79 @@
+{
+  "work_package": "RC ACCEPTANCE RECONCILIATION (HOR-041..043, model availability, release evidence)",
+  "baseline": "8b6c639f08fde2782ca3f2d7ec556be6540e902f",
+  "branch": "feature/hor-v0.2-mission-engine",
+  "model_availability": {
+    "id": "hrt/fugu-max-v2.0",
+    "listed_in_gateway": true,
+    "context_length": 200000,
+    "max_completion_tokens": 64000,
+    "tools": true,
+    "real_conversation": "HTTP 200, choices terisi, jawaban 'OK'",
+    "used_for_corrections": false,
+    "reason": "koreksi dikerjakan lewat OMP dengan model yang sudah terverifikasi; fugu hanya diverifikasi kontraknya"
+  },
+  "suite": {
+    "command": "python -m unittest discover -s tests -t .",
+    "tests": 357,
+    "result": "OK (skipped=1)",
+    "exit": 0
+  },
+  "public_cli_cases": {
+    "positive_real_rea": {
+      "exit": 0,
+      "task": "VERIFIED",
+      "rea_evidence": "1",
+      "receipt": "final_report delivered",
+      "mission": "COMPLETED"
+    },
+    "negative_rea_failure": {
+      "exit": 2,
+      "task": "PARTIAL",
+      "rea_evidence": 0,
+      "receipt": 0,
+      "mission": "FAILED"
+    },
+    "hermes_dropped_requirement": {
+      "exit": 2,
+      "missions_written": 0,
+      "message": "R-02: tidak ada task untuk artefak B"
+    },
+    "hermes_dropped_inspection": {
+      "exit": 0,
+      "inspection_required_stored": 1,
+      "note": "permintaan REA Owner tidak hilang walau Hermes menjawab needs_rea=false"
+    }
+  },
+  "malformed_evidence_regression": {
+    "case": "mission_id/run_id/fencing_token/inspector/operation/subject_path hilang + hash non-heks 64 karakter",
+    "result": "PARTIAL, 0 evidence"
+  },
+  "release_artifacts": {
+    "wheel": {
+      "file": "hor-0.2.0rc1-py3-none-any.whl",
+      "sha256": "0d28058dcfd154e562de128e598076eef2b3ab5f87c6e7e4071046b57465326a"
+    },
+    "sdist": {
+      "file": "hor-0.2.0rc1.tar.gz",
+      "sha256": "4f4eb31c7030cf4ea3d0747d45a592eb80b5cfa8345b497a8f3475183cb37d92"
+    },
+    "clean_install": {
+      "venv": true,
+      "hor_help_exit": 0,
+      "import_version": "0.2.0rc1"
+    }
+  },
+  "commit_under_test": "8b6c639f08fde2782ca3f2d7ec556be6540e902f",
+  "known_limitations": [
+    "engine verifikasi semantik umum masih interface",
+    "watchdog ditunda",
+    "Hermes/REA belum worker eksekusi task",
+    "exactly-once delivery tidak diklaim",
+    "eksekusi paralel belum ada"
+  ],
+  "source_sha256_summary": {
+    "runner.py": "10f9d87728fa7de83943a66f53f667100bed65819956d5271ffd2efd8c4d7347",
+    "cli.py": "c90cb8d9f79e9a9b11662bfd68d768c8a8c84531b062e9c2b716ea7fd91757c4",
+    "directive.py": "f75fca4bb2df8eb9ee56f36dc130dad189aa4ddd35cfff2669a670b4896ca235"
+  }
+}

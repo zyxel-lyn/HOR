@@ -104,16 +104,24 @@ class Hor042EvidenceIntegrity(Base):
 
     def _inspect_with(self, **override):
         r, c = self.dispatched_run()
-        subject = self.ws / "subjects" / "A"
+        subject = self.ws / ".hor_subjects" / c.run_id / "A"
         subject.mkdir(parents=True)
-        (subject / "A.txt").write_text("A:alpha", encoding="utf-8")
+        artifact = self.ws / "A.txt"
+        import shutil
+        shutil.copy2(artifact, subject / "A.txt")
+        members = [{"path": "A.txt",
+                    "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                    "bytes": artifact.stat().st_size}]
+        (subject / "MANIFEST.json").write_text(json.dumps(
+            {"artifact_path": str(artifact), "artifact_sha256": members[0]["sha256"],
+             "run_id": c.run_id, "members": members}), encoding="utf-8")
         good = {"evidence_id": "ev_1", "inspection_result": "ok", "task_id": "A",
                 "mission_id": self.mid, "run_id": c.run_id, "fencing_token": c.fencing_token,
                 "operation": "inspect_artifact", "inspector": "rea",
                 "subject_path": str(subject), "subject_sha256": _sha("snapshot-direktori")}
         good.update(override)
         r.inspection_required = {"A"}
-        r.inspector = lambda tid, art: good
+        r.inspector = lambda tid, art, run: good
         rr = RunnerResult(mission_id=self.mid, status="x")
         r._verify(rr, "A", c)
         count = self.store._con.execute(
@@ -146,6 +154,59 @@ class Hor042EvidenceIntegrity(Base):
 
     def test_inspecting_the_evidence_folder_is_refused(self):
         self.assertEqual(self._inspect_with(subject_path=str(self.ws / "evidence")), ("PARTIAL", 0))
+
+    def test_all_identity_fields_are_required(self):
+        """Planner counterexample: missing identity fields must not pass."""
+        r, c = self.dispatched_run()
+        for field in ("mission_id", "run_id", "fencing_token", "inspector", "operation",
+                      "subject_path", "subject_sha256"):
+            base = {"evidence_id": "ev_1", "inspection_result": "ok", "task_id": "A",
+                    "mission_id": self.mid, "run_id": c.run_id, "fencing_token": c.fencing_token,
+                    "inspector": "rea", "operation": "inspect_artifact",
+                    "subject_path": str(self.ws), "subject_sha256": _sha("snap")}
+            base[field] = None
+            problem = r._inspection_problem(base, "A", str(self.ws / "A.txt"), c,
+                                            type("V", (), {"artifact_sha256": "0" * 64})())
+            self.assertIsNotNone(problem, f"{field} hilang tetapi diterima")
+            self.assertIn("wajib", problem.lower(), f"{field}: {problem}")
+
+    def test_non_hex_64_char_hash_is_refused(self):
+        self.assertEqual(self._inspect_with(subject_sha256="z" * 64), ("PARTIAL", 0))
+
+    def test_artifact_not_in_subject_manifest_is_refused(self):
+        r, c = self.dispatched_run(content="A:alpha")
+        subject = self.ws / "sub_lain"
+        subject.mkdir()
+        (subject / "OTHER.txt").write_text("bukan artefak", encoding="utf-8")
+        (subject / "MANIFEST.json").write_text(json.dumps({"run_id": c.run_id, "members": [
+            {"path": "OTHER.txt", "sha256": hashlib.sha256(b"bukan artefak").hexdigest()}]}), encoding="utf-8")
+        r.inspection_required = {"A"}
+        r.inspector = lambda tid, art, run: {
+            "evidence_id": "ev_x", "inspection_result": "ok", "task_id": "A",
+            "mission_id": self.mid, "run_id": run, "fencing_token": c.fencing_token,
+            "inspector": "rea", "operation": "inspect_artifact",
+            "subject_path": str(subject), "subject_sha256": _sha("snap")}
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        self.assertEqual(self.store.get_task("A")["status"], "PARTIAL")
+
+    def test_subject_manifest_of_another_run_is_refused(self):
+        r, c = self.dispatched_run()
+        subject = self.ws / "sub_run_lain"
+        subject.mkdir()
+        (subject / "A.txt").write_text("A:alpha", encoding="utf-8")
+        sha = hashlib.sha256(b"A:alpha").hexdigest()
+        (subject / "MANIFEST.json").write_text(json.dumps(
+            {"run_id": "run-lain", "members": [{"path": "A.txt", "sha256": sha}]}), encoding="utf-8")
+        r.inspection_required = {"A"}
+        r.inspector = lambda tid, art, run: {
+            "evidence_id": "ev_y", "inspection_result": "ok", "task_id": "A",
+            "mission_id": self.mid, "run_id": run, "fencing_token": c.fencing_token,
+            "inspector": "rea", "operation": "inspect_artifact",
+            "subject_path": str(subject), "subject_sha256": _sha("snap2")}
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        self.assertEqual(self.store.get_task("A")["status"], "PARTIAL")
 
 
 class Hor043RequirementCoverage(unittest.TestCase):
@@ -207,6 +268,35 @@ class Hor043RequirementCoverage(unittest.TestCase):
         plan = self.compile([{"task_id": "A", "instruction": "x A.txt", "deps": ["Z"]}],
                             directive="1. x A.txt\n")
         self.assertFalse(plan.ok)
+
+    def test_one_task_cannot_cover_two_artifacts(self):
+        """Planner: 2 requirements, only task A -> both must not be resolved."""
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha"}],
+                            directive="1. Tulis A.txt berisi A:alpha\n2. Tulis B.txt berisi A:alpha\n")
+        self.assertFalse(plan.ok)
+        self.assertEqual([r.resolved for r in plan.requirements], [True, False])
+
+    def test_ambiguous_mapping_is_rejected(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt", "deps": []},
+                             {"task_id": "A2", "instruction": "Sunting A.txt lagi", "deps": ["A"]}],
+                            directive="1. Tulis A.txt berisi A:alpha\n")
+        self.assertEqual(sum(1 for r in plan.requirements if r.mapped_task), 1)
+        self.assertTrue(all(r.mapped_task != "A2" for r in plan.requirements))
+
+    def test_owner_required_rea_survives_needs_rea_false(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha", "needs_rea": False}],
+                            directive="1. Tulis A.txt berisi A:alpha lalu periksa A.txt dengan REA\n")
+        self.assertEqual([t.inspector for t in plan.tasks], ["rea"])
+
+    def test_prose_requirement_survives_a_numbered_list(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha"}],
+                            directive="# Judul\n\nLaporan harus memuat ringkasan eksekutif.\n\n1. Tulis A.txt berisi A:alpha\n")
+        texts = [r.text for r in plan.requirements]
+        self.assertIn("Laporan harus memuat ringkasan eksekutif.", texts)
+        self.assertFalse(plan.ok, "prosa tanpa task harus membuat plan tidak ok")
 
     def test_original_requirements_keeps_prose(self):
         self.assertEqual(original_requirements("# Judul\n\nTulis laporan akhir.\n"), ["Tulis laporan akhir."])
@@ -270,6 +360,38 @@ class SubmitEndToEnd(unittest.TestCase):
         env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
         return subprocess.run([sys.executable, "-m", "hor.cli", *args], cwd=str(ROOT),
                               capture_output=True, text=True, timeout=timeout, env=env)
+
+    def _submit_with_fake_hermes(self, directive: str, tasks: list[dict]) -> tuple[int, str, Path]:
+        import textwrap
+        ws = Path(tempfile.mkdtemp(prefix="fakeh_"))
+        fake = ws / "fake_hermes.py"
+        fake.write_text("import json\nprint(json.dumps(" + repr({"tasks": tasks, "unresolved": []}) + "))\n",
+                        encoding="utf-8")
+        (ws / "directive.md").write_text(directive, encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
+               "HOR_HERMES_CLI": f'"{sys.executable}" "{fake}"'}
+        r = subprocess.run([sys.executable, "-m", "hor.cli", "mission", "submit", "--workspace", str(ws),
+                            "--database", str(ws / "m.db"), "--directive-file", str(ws / "directive.md"), "--json"],
+                           cwd=str(ROOT), capture_output=True, text=True, timeout=180, env=env)
+        return r.returncode, (r.stderr or r.stdout), ws
+
+    def test_hermes_dropping_a_requirement_is_refused(self):
+        code, out, _ = self._submit_with_fake_hermes(
+            "1. Tulis A.txt berisi: A:alpha\n2. Tulis B.txt berisi: B:beta\n",
+            [{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
+              "expected_content": "A:alpha"}])
+        self.assertEqual(code, 2)
+        self.assertIn("R-02", out)
+
+    def test_hermes_dropping_the_owner_inspection_does_not_lose_it(self):
+        code, out, ws = self._submit_with_fake_hermes(
+            "1. Tulis A.txt berisi: A:alpha lalu periksa A.txt dengan REA\n",
+            [{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
+              "expected_content": "A:alpha", "needs_rea": False}])
+        self.assertEqual(code, 0, out)
+        stored = sqlite3.connect(ws / "m.db").execute(
+            "SELECT inspection_required FROM tasks WHERE task_id='A'").fetchone()[0]
+        self.assertEqual(stored, 1)
 
     def test_submit_persists_the_plan(self):
         ws = Path(tempfile.mkdtemp(prefix="submit_"))

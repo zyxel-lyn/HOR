@@ -20,7 +20,12 @@ from hor.adapters.base import AdapterError, WorkerHandle, process_identity, read
 def find_hermes() -> list[str]:
     exe = os.environ.get("HOR_HERMES_CLI")
     if exe:
-        return [exe]
+        # A launcher may be a full command line ("<python>" "<script>"): split it
+        # into argv, otherwise Windows tries to run the whole string as one file.
+        import shlex
+        parts = shlex.split(exe, posix=False)
+        parts = [p[1:-1] if len(p) > 1 and p[0] == p[-1] == '"' else p for p in parts]
+        return parts or [exe]
     found = shutil.which("hermes")
     if found:
         return [found]
