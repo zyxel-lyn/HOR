@@ -11,8 +11,9 @@ natural-language request reaches the right specialist automatically:
 | **OMP** (Oh My Pi) | Primary coding agent: implementation, debugging, refactoring, testing |
 | **REA** | Primary reverse-engineering agent: authorized artifact analysis over MCP |
 
-Status: **v0.2 development** (v0.1.0-alpha is the released MVP). Not
-production-ready. See [Known limitations](#known-limitations).
+Status: **v0.2.0 stable**. The mission engine is released; see
+[Known limitations](#known-limitations) for what it does not claim.
+Release notes: [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md).
 
 The v0.2 mission engine (persistent store, automatic continuation, recovery,
 evidence verification, mission CLI) is documented in

@@ -4,6 +4,35 @@ All notable changes to HOR are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).
 
+## [0.2.0] - 2026-12-22
+
+Mission engine release: the native multi-agent mission engine with
+automatic continuation, controlled owner resolution, pause/resume,
+persistent SQLite state and evidence verification.
+
+### Added
+- `hor.mission`: mission engine (directive compilation, planning, runner,
+  store, verification, recovery, state machine with guards).
+- Native Hermes planner: the directive is compiled by the real Hermes runtime
+  and validated deterministically (format, types, graph legality, coverage).
+- OMP executor and REA inspector adapters; a required REA inspection happens
+  inside the lifecycle, before any adjudication.
+- `hor mission` CLI: create, submit, start, status, pause, resume, stop,
+  report, inspect, resolve.
+- Controlled owner resolution (`mission resolve`) with explicit task and run
+  IDs, process-identity checks, fencing, dependency and retry-budget guards.
+- Failure-cause diagnostics kept separate from execution outcome.
+
+### Fixed
+- HOR-F01/F02: a PAUSED mission can be resumed again.
+- HOR-F03: `mission report` no longer suggests start/resume for a terminal mission.
+- HOR-F04: an orphaned run can be adjudicated by the owner; raw run facts are kept.
+
+### Verified
+- 430 automated tests: 428 passed, 1 skipped, 1 failed (the failure needs a working
+  default Hermes model configuration; the same path passes with an explicit model).
+- Native Hermes x OMP x REA runtime acceptance: mission 096950e5, three tasks
+  VERIFIED with three real REA inspections.
 ## [0.1.0-alpha] - 2026-12-18
 
 First functional MVP release.
