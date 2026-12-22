@@ -22,6 +22,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
+try:                                    # paket: hor.mission.store
+    from .failure_cause import FailureCause, classify_cause
+except ImportError:                     # dijalankan sebagai skrip lepas
+    from failure_cause import FailureCause, classify_cause  # type: ignore
 from .states import (
     OWNER_ACTORS, GuardError, MissionState, TaskState, WorkerIdentity, guard_not_applicable,
     guard_task_running, guard_verified, guard_worker_mutation, mission,
@@ -680,6 +684,18 @@ class MissionStore:
             if not facts.capture_complete and not error:
                 error = (f"capture tidak lengkap: truncated={facts.capture_truncated} "
                          f"errors={list(facts.capture_errors)}")
+            # Diagnostik PENYEBAB - terpisah dari outcome dan TIDAK mengubah retry.
+            # Disimpan di kolom error hanya bila belum ada pesan yang lebih spesifik,
+            # sehingga tetap terlihat di mission inspect tanpa menimpa error asli.
+            cause = classify_cause(facts.exit_code, facts.agent_end, facts.final_stop_reason,
+                                   timed_out=facts.timed_out, cancelled=facts.cancelled,
+                                   verification_failed=(outcome is not Outcome.SUCCESS
+                                                        and facts.exit_code == 0),
+                                   # stopReason 'error' datang dari lapisan API provider
+                                   provider_error=(facts.final_stop_reason == "error"))
+            if cause is not FailureCause.UNKNOWN_CAUSE:
+                catatan = f"failure_cause={cause.value}"
+                error = f"{error} | {catatan}" if error else catatan
             self._con.execute(
                 "UPDATE runs SET status='EXITED', exit_code=?, agent_end=?, final_stop_reason=?, "
                 "result_ok=?, outcome=?, error=?, capture_complete=?, capture_truncated=?, "
@@ -831,9 +847,43 @@ class MissionStore:
                                      or int(lease["fencing_token"]) != int(r["fencing_token"])):
                 raise StoreError(
                     f"lease task {task_id} milik run {lease['run_id']}, bukan {run_id}")
+            # Identitas proses diperiksa LANGSUNG sebelum mutasi apa pun.
+            # Worker yang masih hidup ATAU identitas yang tidak dapat dipastikan
+            # (PID reuse, error pembacaan) selalu DITOLAK: resolusi tidak boleh
+            # berjalan di atas proses yang mungkin masih bekerja.
+            from .recovery import _pid_state
+            alive, reused = _pid_state(r["worker_pid"], r["worker_created_epoch_ms"])
+            if alive:
+                raise StoreError(
+                    f"worker run {run_id} (pid {r['worker_pid']}) masih hidup: resolusi ditolak")
+            if reused:
+                raise StoreError(
+                    f"pid {r['worker_pid']} sudah dipakai proses lain (PID reuse): identitas tidak pasti")
+            if lease is not None:
+                owner_alive, owner_reused = _pid_state(lease["owner_pid"],
+                                                       lease["owner_created_epoch_ms"])
+                if owner_alive or owner_reused:
+                    raise StoreError(
+                        f"runner/owner pid {lease['owner_pid']} masih hidup atau identitasnya "
+                        f"tidak pasti: resolusi ditolak")
+            # Dependency: task yang bergantung pada task ini tidak boleh sudah berjalan
+            # dari hasil yang belum sah.
+            dependents = self._con.execute(
+                "SELECT task_id, status FROM tasks WHERE mission_id=? AND deps LIKE ?",
+                (mission_id, f'%"{task_id}"%')).fetchall()
+            berjalan = [x["task_id"] for x in dependents
+                        if x["status"] not in ("PENDING", "READY", "BLOCKED")]
+            if berjalan:
+                raise StoreError(
+                    f"task turunan {berjalan} sudah berjalan dari hasil {task_id}: resolusi ditolak")
+            # Retry budget: rearm hanya bila masih ada sisa percobaan.
             if decision not in ("rearm", "cancel", "accept-partial"):
                 raise StoreError(
                     f"keputusan tidak sah: {decision!r} (rearm|cancel|accept-partial)")
+            if decision == "rearm" and int(t["attempts"]) >= int(t["max_attempts"]):
+                raise StoreError(
+                    f"budget retry habis ({t['attempts']}/{t['max_attempts']}): rearm ditolak, "
+                    f"gunakan cancel atau accept-partial")
             frm = TaskState(t["status"])
             now = utcnow()
             if decision == "rearm":
