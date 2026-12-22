@@ -34,6 +34,7 @@ REARM_SAFE = "REARM_SAFE"          # nothing was spawned: safe to return the tas
 BLOCKED = "BLOCKED"                # a worker may exist: never retry automatically
 OWNER_DECIDES = "OWNER_DECIDES"    # worker is alive: pause/stop policy applies
 FACTS_UNKNOWN = "FACTS_UNKNOWN"    # worker is gone but its result was never persisted
+RESOLVED_BY_OWNER = "RESOLVED_BY_OWNER"  # owner sudah mengadjudikasi run ini: bukan in-flight
 CONTINUE = "CONTINUE"              # state is consistent: just keep running
 RECONCILE = "RECONCILE"            # all tasks settled: reconcile the mission
 REPORT_ONLY = "REPORT_ONLY"        # mission final: rebuild the report if missing
@@ -120,10 +121,19 @@ def plan_recovery(con: sqlite3.Connection, mission_id: str,
 
     runs = con.execute(
         "SELECT run_id, task_id, status, worker_pid, worker_created_epoch_ms, "
-        "dispatch_attempted_at, exit_code, outcome FROM runs WHERE mission_id=? "
+        "dispatch_attempted_at, exit_code, outcome, owner_decision, owner_resolved_at "
+        "FROM runs WHERE mission_id=? "
         "ORDER BY started_at", (mission_id,)).fetchall()
     for r in runs:
         if r["status"] not in ("ACTIVE", "RUNNING", "DISPATCHED", "WAITING"):
+            continue
+        if r["owner_decision"] is not None:
+            # Owner sudah mengadjudikasi run ini (cancel/accept-partial/rearm).
+            # Bukan lagi pekerjaan in-flight: recovery tidak boleh BLOCKED karenanya.
+            plan.verdicts.append(RunVerdict(
+                r["run_id"], r["task_id"], RESOLVED_BY_OWNER,
+                f"owner sudah memutuskan: {r['owner_decision']} pada {r['owner_resolved_at']}",
+                worker_pid=r["worker_pid"], worker_alive=False))
             continue
         if r["dispatch_attempted_at"] is None:
             plan.verdicts.append(RunVerdict(r["run_id"], r["task_id"], REARM_SAFE,

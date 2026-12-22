@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS runs (
     answer_path TEXT, dispatch_attempted_at TEXT, error TEXT, attempt_original INTEGER,
     capture_complete INTEGER, capture_truncated INTEGER, capture_bytes INTEGER,
     capture_errors TEXT,
+    owner_decision TEXT, owner_resolved_at TEXT,
     started_at TEXT NOT NULL, finished_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_runs_active_attempt ON runs(task_id, attempt)
     WHERE status IN ('ACTIVE','DISPATCHED','WAITING','RUNNING');

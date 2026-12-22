@@ -688,13 +688,12 @@ class MissionStore:
                 error = (f"capture tidak lengkap: truncated={facts.capture_truncated} "
                          f"errors={list(facts.capture_errors)}")
             # Diagnostik PENYEBAB - terpisah dari outcome dan TIDAK mengubah retry.
+            # verification_failed TIDAK pernah disimpulkan di sini: verifikasi aktual
+            # belum dijalankan pada tahap ini (dibuktikan verify_and_attach, bukan mark_run_facts).
             # provider_evidence hanya diisi bila runtime MEMBERI bukti eksplisit:
             # stop reason 'error' saja tidak cukup.
             cause = classify_cause(facts.exit_code, facts.agent_end, facts.final_stop_reason,
                                    timed_out=facts.timed_out, cancelled=facts.cancelled,
-                                   verification_failed=(outcome is not Outcome.SUCCESS
-                                                        and facts.exit_code == 0
-                                                        and facts.final_stop_reason != "error"),
                                    provider_evidence=getattr(facts, "provider_evidence", None))
             if cause is not FailureCause.UNKNOWN_CAUSE:
                 catatan = f"failure_cause={cause.value}"
@@ -905,12 +904,21 @@ class MissionStore:
             self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
             self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
             if decision == "rearm":
-                # Keamanan efek samping harus TERBUKTI sebelum rearm:
-                # outcome yang tidak diketahui tanpa bukti tidak boleh diulang.
-                run_outcome = (r["outcome"] or "UNKNOWN").upper()
-                if run_outcome not in ("SUCCESS", "FAILED", "EMPTY"):
+                # Keamanan efek samping harus TERBUKTI sebelum rearm. Satu-satunya
+                # sumber kebenaran adalah kebijakan retry yang sudah ada:
+                # may_retry(outcome, retry_policy). Outcome yang diketahui
+                # (SUCCESS/EMPTY/FAILED) TIDAK otomatis aman diulang.
+                from .worker import Outcome, RetryPolicy, may_retry
+                run_outcome = (r["outcome"] or Outcome.OUTCOME_UNKNOWN.value).upper()
+                policy = RetryPolicy(t["retry_policy"])
+                try:
+                    outcome_enum = Outcome(run_outcome)
+                except ValueError:
+                    outcome_enum = Outcome.OUTCOME_UNKNOWN
+                if not may_retry(outcome_enum, policy):
                     raise StoreError(
-                        f"rearm ditolak: outcome run {run_id} = {run_outcome} "
+                        f"rearm ditolak: outcome {run_outcome} dengan retry_policy "
+                        f"{policy.value} tidak mengizinkan percobaan ulang "
                         f"(keamanan efek samping tidak terbukti). Gunakan cancel atau accept-partial.")
                 # Run TIDAK diubah (raw execution facts dipertahankan).
                 # Keputusan owner dicatat sebagai event terpisah, bukan menimpa kolom run.
@@ -931,6 +939,12 @@ class MissionStore:
             self._event("resolution", actor, mission_id=mission_id, task_id=task_id,
                         run_id=run_id, frm=frm, to=to,
                         detail=f"decision={decision} run_id={run_id} reason={reason}")
+            # Status adjudikasi dipersistensikan pada run itu sendiri. Raw facts
+            # (status, exit_code, outcome, error) TIDAK diubah: yang ditulis hanya
+            # kolom adjudikasi, agar recovery tahu run ini sudah diselesaikan owner.
+            self._con.execute(
+                "UPDATE runs SET owner_decision=?, owner_resolved_at=? WHERE run_id=?",
+                (decision, now, run_id))
             return to.value
 
     # ------------------------------------------------------------ evidence

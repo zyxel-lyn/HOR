@@ -137,8 +137,10 @@ class RearmSafety(Base):
         return c
 
     def _exited_known(self):
-        """Run EXITED dengan outcome yang diketahui (FAILED) - rearm boleh."""
+        """Run EXITED dengan outcome FAILED dan policy yang MENGIZINKAN retry."""
         c = self._claim_with_dead_worker()
+        self.store._con.execute(
+            "UPDATE tasks SET retry_policy='idempotent' WHERE task_id='A'")
         facts = RunFacts(exit_code=1, agent_end=True, final_stop_reason="max_tokens",
                          error="berhenti normal")
         self.store.mark_run_facts(c.run_id, c.fencing_token, facts)
