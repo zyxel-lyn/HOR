@@ -102,12 +102,13 @@ def process_identity(pid: int) -> int:
             raise AdapterError(f"process_identity: gagal menjalankan powershell: {e}") from e
         raw = out.stdout.strip()
         if not raw.isdigit():
-            # powershell berjalan tetapi tidak memberi creation time:
-            # proses tidak ada ATAU tidak terbaca. Kita TIDAK menyimpulkannya.
-            if out.returncode == 0 and raw == "":
-                raise ProcessGone(pid)
-            raise AdapterError(f"tidak dapat membaca creation time pid {pid} "
-                               f"(output {raw[:40]!r}, exit {out.returncode})")
+            # powershell berjalan tetapi tidak memberi creation time.
+            # Ini TIDAK membuktikan proses tidak ada: proses yang tidak ada dan
+            # proses yang tidak boleh dibaca menghasilkan keluaran yang sama.
+            # Hanya bukti eksplisit yang boleh menghasilkan ProcessGone.
+            raise AdapterError(
+                f"tidak dapat membaca creation time pid {pid} "
+                f"(exit {out.returncode}, stdout {raw[:40]!r}, stderr {(out.stderr or '').strip()[:80]!r})")
         # FILETIME (100ns sejak 1601) -> epoch ms
         return int(raw) // 10000 - 11644473600000
     raise AdapterError("process_identity: platform tidak didukung")

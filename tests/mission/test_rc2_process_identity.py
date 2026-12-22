@@ -161,9 +161,14 @@ class ResolutionSafety(Base):
 
 
 class OrphanRunAfterDispatch(Base):
-    """Kasus HOR-F04: run yatim, outcome UNKNOWN, worker mati, lease masih ada."""
+    """Kasus HOR-F04: run yatim, outcome UNKNOWN, worker mati, lease masih ada.
 
-    def test_orphan_unknown_can_be_resolved_when_provably_dead(self):
+    Sesuai keputusan RC2: rearm DITOLAK untuk outcome UNKNOWN (keamanan efek
+    samping tidak terbukti). Jalur aman adalah cancel, dan mission dapat
+    dilanjutkan lewat successor.
+    """
+
+    def test_orphan_unknown_is_refused_for_rearm_but_cancellable(self):
         rid = self._run_exited(pid=999999, created=1)
         con = self.store._con
         con.execute("UPDATE runs SET outcome='UNKNOWN', worker_created_epoch_ms=1 WHERE run_id=?", (rid,))
@@ -172,8 +177,10 @@ class OrphanRunAfterDispatch(Base):
                     (rid, 999998))
         con.commit()
         with mock.patch("hor.adapters.base.process_identity", side_effect=ProcessGone(1)):
-            status = self.store.resolve_task(self.mid, "A", rid, "rearm", "worker yatim terbukti mati")
-        self.assertEqual(status, TaskState.READY.value)
+            with self.assertRaises(StoreError):
+                self.store.resolve_task(self.mid, "A", rid, "rearm", "worker yatim terbukti mati")
+            status = self.store.resolve_task(self.mid, "A", rid, "cancel", "worker yatim terbukti mati")
+        self.assertEqual(status, TaskState.CANCELLED.value)
 
 
 class CliResolve(unittest.TestCase):

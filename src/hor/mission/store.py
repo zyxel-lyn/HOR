@@ -835,8 +835,10 @@ class MissionStore:
             r = self.get_run(run_id)
             if r["task_id"] != task_id:
                 raise StoreError(f"run {run_id} milik task {r['task_id']}, bukan {task_id}")
-            if r["status"] != EXITED:
-                raise StoreError(f"run {run_id} belum EXITED: status {r['status']}")
+            # Run boleh RUNNING bila worker terbukti mati (HOR-F04): status EXITED
+            # bukan syarat mutlak, tetapi fakta eksekusinya tidak boleh dipalsukan.
+            if r["status"] not in (EXITED, "RUNNING"):
+                raise StoreError(f"run {run_id} berstatus {r['status']}: resolusi tidak diizinkan")
             counter = self._con.execute(
                 "SELECT last_token FROM fencing_counters WHERE task_id=?",
                 (task_id,)).fetchone()
@@ -903,8 +905,15 @@ class MissionStore:
             self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
             self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
             if decision == "rearm":
-                self._con.execute("UPDATE runs SET status='CANCELLED', error=? WHERE run_id=?",
-                                  ("owner rearm: " + reason, run_id))
+                # Keamanan efek samping harus TERBUKTI sebelum rearm:
+                # outcome yang tidak diketahui tanpa bukti tidak boleh diulang.
+                run_outcome = (r["outcome"] or "UNKNOWN").upper()
+                if run_outcome not in ("SUCCESS", "FAILED", "EMPTY"):
+                    raise StoreError(
+                        f"rearm ditolak: outcome run {run_id} = {run_outcome} "
+                        f"(keamanan efek samping tidak terbukti). Gunakan cancel atau accept-partial.")
+                # Run TIDAK diubah (raw execution facts dipertahankan).
+                # Keputusan owner dicatat sebagai event terpisah, bukan menimpa kolom run.
                 self._con.execute(
                     "UPDATE tasks SET status=?, finished_at=NULL, updated_at=? WHERE task_id=?",
                     (TaskState.READY.value, now, task_id))
