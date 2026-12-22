@@ -58,11 +58,30 @@ def process_identity(pid: int) -> int:
     except ImportError:
         pass
     if __import__("sys").platform == "win32":
+        import os
         import subprocess
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CreationDate.ToFileTimeUtc()"],
-            capture_output=True, text=True)
+        # Absolute path: PATH may be empty or altered, which is not an OMP problem.
+        root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        exe = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if not exe.is_file():
+            raise AdapterError(f"process_identity: powershell tidak ditemukan di {exe}")
+        # PowerShell needs a usable environment to load its assemblies, so an
+        # emptied PATH (a test sandbox) is repaired here rather than crashing.
+        env = dict(os.environ)
+        env.setdefault("SystemRoot", root)          # PowerShell needs it to start
+        env.setdefault("WINDIR", root)
+        path_parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+        for needed in (str(Path(root) / "System32"), str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0")):
+            if needed not in path_parts:
+                path_parts.append(needed)
+        env["PATH"] = os.pathsep.join(path_parts)
+        try:
+            out = subprocess.run(
+                [str(exe), "-NoProfile", "-NonInteractive", "-Command",
+                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CreationDate.ToFileTimeUtc()"],
+                capture_output=True, text=True, timeout=60, env=env, encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError) as e:
+            raise AdapterError(f"process_identity: gagal menjalankan powershell: {e}") from e
         raw = out.stdout.strip()
         if not raw.isdigit():
             raise AdapterError(f"tidak dapat membaca creation time pid {pid}")

@@ -96,7 +96,7 @@ class LiveWorker:
     """A running child: pipe capture persisted to disk, plus a real wait()."""
 
     def __init__(self, proc: subprocess.Popen, stdout_path: str, stderr_path: str,
-                 run_id: str, created_ms: int, kind: WorkerKind, max_bytes: int = MAX_CAPTURE_BYTES):
+                 run_id: str, created_ms: "int | None", kind: WorkerKind, max_bytes: int = MAX_CAPTURE_BYTES):
         self.proc = proc
         self.run_id = run_id
         self.created_ms = created_ms
@@ -227,8 +227,15 @@ class OmpAdapter:
         env = dict(os.environ, **(req.env or {}))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 stdin=subprocess.DEVNULL, env=env, cwd=req.workspace)
+        # A fast process can already be gone: an unreadable creation time means
+        # "identity not available", not a failed spawn. The exit code and the
+        # capture decide the outcome; a missing identity is never assumed alive.
+        try:
+            created = process_identity(proc.pid)
+        except AdapterError:
+            created = None
         return LiveWorker(proc, str(out_dir / "omp.stdout.jsonl"), str(out_dir / "omp.stderr.txt"),
-                          run_id, process_identity(proc.pid), self.kind)
+                          run_id, created, self.kind)
 
     def parse(self, live: LiveWorker, exit_code: int | None, timed_out: bool = False,
               cancelled: bool = False, req: WorkerRequest | None = None) -> WorkerResult:

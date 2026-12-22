@@ -106,6 +106,18 @@ class Requirement:
     text: str
     resolved: bool
     reason: str = ""
+    index: int = 0
+    mapped_task: str | None = None
+
+    @property
+    def key(self) -> str:
+        """Stable identity: position + short digest of the original text."""
+        return f"{self.req_id}-{hashlib.sha256(self.text.encode('utf-8')).hexdigest()[:8]}"
+
+    def to_dict(self) -> dict:
+        return {"req_id": self.req_id, "key": self.key, "index": self.index, "text": self.text,
+                "resolved": self.resolved, "reason": self.reason,
+                "mapped_task": self.mapped_task}
 
 
 @dataclass
@@ -141,7 +153,8 @@ class MissionPlan:
     def to_json(self) -> str:
         return json.dumps({
             "directive_sha256": self.directive_sha256,
-            "requirements": [vars(r) for r in self.requirements],
+            "directive": self.directive,
+            "requirements": [r.to_dict() for r in self.requirements],
             "tasks": [vars(t) for t in self.tasks],
             "agents": self.agents,
             "errors": self.errors,
@@ -205,33 +218,92 @@ def compile_directive(text: str, artifact_dir: str | Path) -> MissionPlan:
     return plan
 
 
+def _tokens(s: str) -> set[str]:
+    return {w for w in re.split(r"[^\w:]+", s.lower()) if w}
+
+
+def _match_task(text: str, tasks: list[PlannedTask]) -> PlannedTask | None:
+    """Map one original requirement to the Hermes task that implements it.
+
+    A match needs a shared artifact token (the file name stem) or strong token
+    overlap, so a one-task answer cannot be mapped to two requirements.
+    """
+    want = _tokens(text)
+    stems = {Path(w).stem.lower() for w in want if "." in w}
+    best, best_score = None, 0.0
+    for task in tasks:
+        have = _tokens(task.instruction) | _tokens(task.task_id)
+        score = len(want & have) / max(1, len(want | have))
+        if stems & {task.task_id.lower(), *_tokens(task.instruction)}:
+            score += 0.5
+        if score > best_score:
+            best, best_score = task, score
+    return best if best_score >= 0.34 else None
+
+
+def original_requirements(text: str) -> list[str]:
+    """The requirements of the ORIGINAL directive, in order.
+
+    Every directive item is a requirement, and a directive with prose but no
+    numbered items still has one requirement per non-empty paragraph. Nothing is
+    dropped: an item that cannot be understood stays and is reported.
+    """
+    items = []
+    for line in text.splitlines():
+        m = _ITEM.match(line)
+        if m:
+            items.append(m.group("text").strip())
+    if not items:
+        items = [b.strip() for b in text.split("\n\n") if b.strip() and not b.strip().startswith("#")]
+    return items
+
+
 def validate_hermes_compilation(compilation: HermesCompilation, artifact_dir: str | Path,
                                directive: str = "") -> MissionPlan:
-    """Deterministic validation of a Hermes-produced manifest.
+    """Validate a Hermes-produced manifest and reconcile requirement coverage.
 
-    The deterministic compiler is the authority on FORMAT and GRAPH legality:
-    a Hermes manifest that violates it is refused, not silently accepted.
+    Hermes is the authority on MEANING; this deterministic validator is the
+    authority on FORMAT, TYPES, GRAPH LEGALITY and COVERAGE. A Hermes manifest
+    that drops a requirement is refused (HOR-043), never silently accepted.
     """
     plan = MissionPlan(directive=directive,
                        directive_sha256=hashlib.sha256(directive.encode("utf-8")).hexdigest())
     if compilation.exit_code != 0:
         plan.errors.append(f"Hermes gagal dieksekusi (exit {compilation.exit_code})")
+
     ids: set[str] = set()
     for i, task in enumerate(compilation.tasks):
-        tid = str(task.get("task_id") or "").strip()
-        if not tid:
-            plan.errors.append(f"task #{i} tanpa task_id dari Hermes")
+        if not isinstance(task, dict):
+            plan.errors.append(f"task #{i} dari Hermes bukan object")
             continue
+        tid = task.get("task_id")
+        if not isinstance(tid, str) or not tid.strip():
+            plan.errors.append(f"task #{i} tanpa task_id bertipe string")
+            continue
+        tid = tid.strip()
         if tid in ids:
             plan.errors.append(f"task_id duplikat dari Hermes: {tid}")
             continue
         ids.add(tid)
-        artifact = str(Path(artifact_dir) / f"{tid}.txt")
+        deps = task.get("deps") or []
+        if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+            plan.errors.append(f"deps {tid} harus list of string")
+            continue
+        expected = task.get("expected_content")
+        if expected is not None and not isinstance(expected, str):
+            plan.errors.append(f"expected_content {tid} harus string")
+            continue
+        instruction = task.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            plan.errors.append(f"instruction {tid} kosong")
+            continue
         plan.tasks.append(PlannedTask(
-            task_id=tid, instruction=str(task.get("instruction") or ""),
-            deps=tuple(str(d) for d in (task.get("deps") or [])),
-            expected_content=task.get("expected_content"), artifact=artifact,
+            task_id=tid, instruction=instruction.strip(), deps=tuple(deps),
+            expected_content=expected,
+            artifact=str(Path(artifact_dir) / f"{tid}.txt"),
             inspector="rea" if task.get("needs_rea") else None))
+
+    # dependency graph
     for task in plan.tasks:
         for d in task.deps:
             if d not in ids:
@@ -252,11 +324,40 @@ def validate_hermes_compilation(compilation: HermesCompilation, artifact_dir: st
 
     for n in graph:
         visit(n)
-    for item in compilation.unresolved:
-        plan.requirements.append(Requirement(f"U-{len(plan.requirements)+1}", item, False,
-                                             "Hermes tidak dapat memahami item ini"))
+
+    # workspace containment: no task may escape the mission workspace
+    root = Path(artifact_dir).resolve()
     for task in plan.tasks:
-        plan.requirements.append(Requirement(f"R-{task.task_id}", task.instruction, True))
+        try:
+            Path(task.artifact).resolve().relative_to(root)
+        except ValueError:
+            plan.errors.append(f"artefak {task.task_id} keluar dari workspace")
+
+    # requirement coverage reconciliation
+    originals = original_requirements(directive) if directive else []
+    mapped: set[int] = set()
+    for k, text in enumerate(originals, 1):
+        req = Requirement(f"R-{k:02d}", text, False, index=k)
+        match = _match_task(text, plan.tasks)
+        if match is not None and k not in mapped:
+            mapped.add(k)
+            plan.requirements.append(Requirement(req.req_id, text, True, index=k,
+                                                 mapped_task=match.task_id))
+        else:
+            plan.requirements.append(Requirement(
+                req.req_id, text, False, index=k,
+                reason="requirement tidak terpetakan ke task hasil kompilasi Hermes"))
+    for item in compilation.unresolved:
+        plan.requirements.append(Requirement(
+            f"U-{len(plan.requirements)+1}", str(item), False,
+            reason="Hermes tidak dapat memahami item ini"))
+    unmapped_tasks = [t.task_id for t in plan.tasks
+                      if originals and not any(_match_task(o, [t]) for o in originals)]
+    if unmapped_tasks:
+        plan.requirements.append(Requirement(
+            "X-01", f"task tanpa requirement asal: {unmapped_tasks}", False,
+            reason="task hasil kompilasi tidak dapat ditelusuri ke requirement asli"))
+
     if not plan.tasks:
         plan.errors.append("Hermes tidak menghasilkan task apa pun")
     plan.agents = {"hermes": ["menerima direktif", "menganalisis requirement", "membentuk manifest",

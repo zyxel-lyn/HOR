@@ -164,7 +164,8 @@ class MissionRunner:
                     self._resume_verification(res, row["task_id"])
 
         try:
-            while res.processed < max_tasks and time.time() - started < deadline_s:
+            # max_tasks=None means unlimited for this mission (the deadline still bounds it).
+            while (max_tasks is None or res.processed < max_tasks) and time.time() - started < deadline_s:
                 m = self.store.get_mission(mission_id)
                 if MissionState(m["status"]) is MissionState.PAUSED:
                     res.status = "PAUSED"
@@ -425,6 +426,46 @@ class MissionRunner:
                       attempt=run["attempt"], mission_id=run["mission_id"])
         self._verify(res, tid, claim)
 
+    def _inspection_problem(self, inspection, tid: str, artifact: str,
+                            claim: "Claim", verdict) -> str | None:
+        """Why this inspection cannot support VERIFIED (None when it can)."""
+        if not isinstance(inspection, dict):
+            return "bukan object"
+        if not inspection.get("evidence_id"):
+            return "evidence_id kosong"
+        result = str(inspection.get("inspection_result") or "").lower()
+        if result not in ("ok", "success", "passed", "complete", "complete-within-view"):
+            return f"hasil inspeksi bukan keberhasilan ({result or 'kosong'})"
+        if inspection.get("task_id") != tid:
+            return f"task_id tidak cocok ({inspection.get('task_id')!r} != {tid!r})"
+        for field, want in (("mission_id", claim.mission_id), ("run_id", claim.run_id),
+                            ("fencing_token", claim.fencing_token)):
+            if inspection.get(field) is not None and str(inspection.get(field)) != str(want):
+                return f"{field} tidak cocok"
+        sha = inspection.get("subject_sha256")
+        if not isinstance(sha, str) or len(sha) != 64:
+            return "subject_sha256 tidak lengkap (tidak diisi otomatis dari artefak)"
+        known = {verdict.artifact_sha256} | set(self.store.accepted_hashes(tid))
+        if sha in known:
+            return "subject hash sama dengan artefak/hash yang sudah diterima: evidence stale atau reused"
+        subject = str(inspection.get("subject_path") or "")
+        if subject:
+            try:
+                Path(subject).resolve().relative_to(Path(self.workspace).resolve())
+            except ValueError:
+                return "subject di luar workspace"
+            ev_root = Path(self.evidence_dir).resolve()
+            try:
+                Path(subject).resolve().relative_to(ev_root)
+                raised = True
+            except ValueError:
+                raised = False
+            if raised:
+                return "subject berada di folder evidence, bukan artefak target"
+            if Path(subject).resolve() == Path(artifact).resolve():
+                return "subject adalah artefak task itu sendiri, bukan pemeriksaan independen"
+        return None
+
     def _reject(self, res: "RunnerResult", tid: str, reason: str) -> None:
         """Record a verification refusal without ever raising past the runner."""
         try:
@@ -513,14 +554,18 @@ class MissionRunner:
             except Exception as e:  # noqa: BLE001
                 self._reject(res, tid, f"REA gagal: {str(e)[:160]}")
                 return
-            if not (isinstance(inspection, dict) and inspection.get("evidence_id")):
-                self._reject(res, tid, "REA tidak menghasilkan evidence_id: verifikasi ditolak")
+            # HOR-042: an evidence_id alone proves nothing. The inspection is
+            # checked for identity, subject, result and freshness, and a failed,
+            # malformed, stale or foreign inspection is refused.
+            problem = self._inspection_problem(inspection, tid, artifact, claim, verdict)
+            if problem:
+                self._reject(res, tid, f"evidence REA ditolak: {problem}")
                 return
             # Evidence is stored BEFORE the verification is declared passed.
             self.store.add_evidence(
                 claim.run_id, claim.fencing_token, kind="rea_inspection",
                 path=inspection.get("evidence_path") or artifact,
-                sha256=inspection.get("subject_sha256") or verdict.artifact_sha256,
+                sha256=inspection["subject_sha256"],
                 source=f"rea:{inspection.get('operation', 'inspect_artifact')}",
                 note=json.dumps(inspection, default=str))
         content = Path(artifact).read_text(encoding="utf-8", errors="replace")

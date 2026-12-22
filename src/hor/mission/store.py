@@ -227,12 +227,36 @@ class MissionStore:
             self._event("transition", actor, mission_id=mission_id, frm=cur, to=new, detail=reason)
 
     # ---------------------------------------------------------------- tasks
+    def set_execution_plan(self, mission_id: str, *, directive_path: str | None,
+                           directive_sha256: str, plan: dict, plan_path: str | None,
+                           compiled_by: str) -> None:
+        """Persist the ONE execution plan of a mission (HOR-041).
+
+        Starting or resuming a mission must never recompile the directive: this
+        stored plan is the single source of truth.
+        """
+        with self.immediate():
+            self._con.execute(
+                "UPDATE missions SET directive_path=?, directive_sha256=?, plan_json=?, "
+                "plan_path=?, compiled_at=?, compiled_by=? WHERE mission_id=?",
+                (directive_path, directive_sha256, json.dumps(plan, sort_keys=True),
+                 plan_path, utcnow(), compiled_by, mission_id))
+
+    def get_execution_plan(self, mission_id: str) -> dict | None:
+        row = self._con.execute("SELECT plan_json, directive_sha256, compiled_by, compiled_at "
+                                "FROM missions WHERE mission_id=?", (mission_id,)).fetchone()
+        if row is None or not row["plan_json"]:
+            return None
+        return {"plan": json.loads(row["plan_json"]), "directive_sha256": row["directive_sha256"],
+                "compiled_by": row["compiled_by"], "compiled_at": row["compiled_at"]}
+
     def add_task(self, mission_id: str, task_id: str, title: str, instruction: str,
                  deps: list[str] | None = None, priority: int = 0,
                  manifest_pos: int = 0, assigned_agent: str | None = None,
                  resource_key: str | None = None, max_attempts: int = 2,
                  retry_policy: RetryPolicy = RetryPolicy.NEVER,
-                 expected_content: str | None = None) -> None:
+                 expected_content: str | None = None, inspection_required: bool = False,
+                 artifact_dir: str | None = None) -> None:
         with self.immediate():
             known = {r[0] for r in self._con.execute(
                 "SELECT task_id FROM tasks WHERE mission_id=?", (mission_id,))}
@@ -242,11 +266,12 @@ class MissionStore:
             self._con.execute(
                 "INSERT INTO tasks (task_id,mission_id,title,instruction,deps,status,"
                 "priority,manifest_pos,assigned_agent,resource_key,max_attempts,retry_policy,"
-                "expected_content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "expected_content,inspection_required,artifact_dir,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, mission_id, title, instruction, json.dumps(deps or []),
                  TaskState.PENDING.value, priority, manifest_pos, assigned_agent,
                  resource_key, max_attempts, retry_policy.value, expected_content,
-                 utcnow(), utcnow()))
+                 int(bool(inspection_required)), artifact_dir, utcnow(), utcnow()))
 
     def get_task(self, task_id: str) -> sqlite3.Row:
         row = self._con.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()

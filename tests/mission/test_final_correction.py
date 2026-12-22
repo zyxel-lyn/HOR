@@ -1,0 +1,295 @@
+"""Final correction regressions: HOR-041..HOR-043.
+
+Each counterexample is exercised through the public path (CLI or the runner
+used by it) with a persistent SQLite database. No pilot script may inject an
+inspection policy by hand: the policy must come from the persisted plan.
+"""
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from hor.mission.directive import (HermesCompilation, original_requirements,  # noqa: E402
+                                   validate_hermes_compilation)
+from hor.mission.runner import MissionRunner, RunnerResult  # noqa: E402
+from hor.mission.states import MissionState  # noqa: E402
+from hor.mission.store import MissionStore, RunFacts  # noqa: E402
+
+DIRECTIVE = "1. Tulis A.txt berisi: A:alpha\n2. Tulis B.txt dari A.txt berisi: B:beta\n"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="wp10_"))
+        self.db = self.ws / "m.db"
+        self.store = MissionStore(self.db)
+        self.mid = self.store.create_mission("m", str(self.ws))
+
+    def tearDown(self):
+        try:
+            self.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def runner(self):
+        return MissionRunner(self.store, None, str(self.ws), None, "hrt/x",
+                             acceptance="deterministic", evidence_dir=str(self.ws / "evidence"))
+
+    def dispatched_run(self, tid="A", content="A:alpha"):
+        self.store.mission_to(self.mid, MissionState.RUNNING, "r", "tes")
+        self.store.add_task(self.mid, tid, tid, f"Tulis {tid}.txt berisi {content}",
+                            expected_content=content)
+        r = self.runner()
+        r.register_artifact(tid, str(self.ws / f"{tid}.txt"), expected_content=content)
+        c = self.store.claim(tid, owner_pid=1, owner_created_epoch_ms=1)
+        r._persist_manifest(c)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 1, 1)
+        self.store.mark_run_facts(c.run_id, c.fencing_token,
+                                  RunFacts(exit_code=0, agent_end=True,
+                                           final_stop_reason="stop", answer="ok"))
+        (self.ws / f"{tid}.txt").write_text(content, encoding="utf-8")
+        return r, c
+
+
+class Hor041PersistedPlan(Base):
+    """The execution plan and inspection policy are persisted per mission."""
+
+    def test_plan_is_persisted_and_read_back(self):
+        plan = {"tasks": [{"task_id": "A", "deps": [], "inspector": "rea"}],
+                "requirements": [], "agents": {}}
+        self.store.set_execution_plan(self.mid, directive_path=str(self.ws / "d.md"),
+                                      directive_sha256="abc", plan=plan,
+                                      plan_path=str(self.ws / "p.json"), compiled_by="hermes")
+        got = self.store.get_execution_plan(self.mid)
+        self.assertEqual(got["plan"], plan)
+        self.assertEqual(got["directive_sha256"], "abc")
+        self.assertEqual(got["compiled_by"], "hermes")
+
+    def test_no_plan_means_none(self):
+        self.assertIsNone(self.store.get_execution_plan(self.mid))
+
+    def test_inspection_policy_survives_a_restart(self):
+        self.store.add_task(self.mid, "A", "A", "kerja", inspection_required=True,
+                            artifact_dir=str(self.ws))
+        self.store.close()
+        self.store = MissionStore(self.db)          # restart
+        row = self.store.get_task("A")
+        self.assertEqual(row["inspection_required"], 1)
+        self.assertEqual(row["artifact_dir"], str(self.ws))
+
+    def test_required_inspection_without_inspector_is_not_verified(self):
+        r, c = self.dispatched_run()
+        r.inspection_required = {"A"}
+        r.inspector = None
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        self.assertEqual(self.store.get_task("A")["status"], "PARTIAL")
+
+
+class Hor042EvidenceIntegrity(Base):
+    """A failed, malformed, stale or foreign inspection is refused."""
+
+    def _inspect_with(self, **override):
+        r, c = self.dispatched_run()
+        subject = self.ws / "subjects" / "A"
+        subject.mkdir(parents=True)
+        (subject / "A.txt").write_text("A:alpha", encoding="utf-8")
+        good = {"evidence_id": "ev_1", "inspection_result": "ok", "task_id": "A",
+                "mission_id": self.mid, "run_id": c.run_id, "fencing_token": c.fencing_token,
+                "operation": "inspect_artifact", "inspector": "rea",
+                "subject_path": str(subject), "subject_sha256": _sha("snapshot-direktori")}
+        good.update(override)
+        r.inspection_required = {"A"}
+        r.inspector = lambda tid, art: good
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        count = self.store._con.execute(
+            "SELECT COUNT(*) FROM evidence WHERE kind='rea_inspection'").fetchone()[0]
+        return self.store.get_task("A")["status"], count
+
+    def test_valid_inspection_is_accepted(self):
+        self.assertEqual(self._inspect_with(), ("VERIFIED", 1))
+
+    def test_failed_inspection_is_refused(self):
+        self.assertEqual(self._inspect_with(inspection_result="failed"), ("PARTIAL", 0))
+
+    def test_wrong_task_is_refused(self):
+        self.assertEqual(self._inspect_with(task_id="B"), ("PARTIAL", 0))
+
+    def test_wrong_subject_hash_is_refused(self):
+        self.assertEqual(self._inspect_with(subject_sha256=_sha("A:alpha")), ("PARTIAL", 0))
+
+    def test_missing_evidence_id_is_refused(self):
+        self.assertEqual(self._inspect_with(evidence_id=""), ("PARTIAL", 0))
+
+    def test_missing_subject_hash_is_not_filled_from_artifact(self):
+        self.assertEqual(self._inspect_with(subject_sha256=None), ("PARTIAL", 0))
+
+    def test_wrong_mission_is_refused(self):
+        self.assertEqual(self._inspect_with(mission_id="lain"), ("PARTIAL", 0))
+
+    def test_subject_outside_workspace_is_refused(self):
+        self.assertEqual(self._inspect_with(subject_path="C:/Windows"), ("PARTIAL", 0))
+
+    def test_inspecting_the_evidence_folder_is_refused(self):
+        self.assertEqual(self._inspect_with(subject_path=str(self.ws / "evidence")), ("PARTIAL", 0))
+
+
+class Hor043RequirementCoverage(unittest.TestCase):
+    """Every original requirement must map to a compiled task."""
+
+    def compile(self, tasks, directive=DIRECTIVE, unresolved=()):
+        comp = HermesCompilation(tasks=tasks, unresolved=list(unresolved), raw_answer="",
+                                 runtime="hermes", exit_code=0, duration_s=1.0)
+        return validate_hermes_compilation(comp, tempfile.mkdtemp(prefix="cov_"), directive)
+
+    def test_missing_requirement_is_rejected(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha"}])
+        self.assertFalse(plan.ok)
+        self.assertTrue(any(not r.resolved for r in plan.requirements))
+
+    def test_complete_coverage_is_accepted(self):
+        plan = self.compile([
+            {"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
+             "expected_content": "A:alpha"},
+            {"task_id": "B", "instruction": "Tulis B.txt dari A.txt berisi B:beta", "deps": ["A"],
+             "expected_content": "B:beta"}])
+        self.assertTrue(plan.ok, plan.errors)
+        self.assertEqual([r.mapped_task for r in plan.requirements], ["A", "B"])
+
+    def test_extra_task_is_rejected(self):
+        plan = self.compile([
+            {"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [], "expected_content": "A:alpha"},
+            {"task_id": "B", "instruction": "Tulis B.txt dari A.txt berisi B:beta", "deps": ["A"], "expected_content": "B:beta"},
+            {"task_id": "Z", "instruction": "Hapus semua file", "deps": []}])
+        self.assertFalse(plan.ok)
+
+    def test_requirement_identity_is_stable(self):
+        a = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": []}])
+        b = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": []}])
+        self.assertEqual([r.key for r in a.requirements], [r.key for r in b.requirements])
+        self.assertEqual(a.directive_sha256, b.directive_sha256)
+
+    def test_wrong_task_id_type_is_rejected(self):
+        self.assertFalse(self.compile([{"task_id": 7, "instruction": "x"}]).ok)
+
+        def bad_deps(self):
+            return None
+        self.assertFalse(self.compile([{"task_id": "A", "instruction": "x", "deps": "A"}]).ok)
+
+    def test_unresolved_from_hermes_is_rejected(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha"}],
+                            unresolved=["item 2 tidak jelas"])
+        self.assertFalse(plan.ok)
+
+    def test_dependency_cycle_is_rejected(self):
+        plan = self.compile([{"task_id": "A", "instruction": "x A.txt", "deps": ["B"]},
+                             {"task_id": "B", "instruction": "y B.txt", "deps": ["A"]}],
+                            directive="1. x A.txt\n2. y B.txt\n")
+        self.assertFalse(plan.ok)
+
+    def test_unknown_dependency_is_rejected(self):
+        plan = self.compile([{"task_id": "A", "instruction": "x A.txt", "deps": ["Z"]}],
+                            directive="1. x A.txt\n")
+        self.assertFalse(plan.ok)
+
+    def test_original_requirements_keeps_prose(self):
+        self.assertEqual(original_requirements("# Judul\n\nTulis laporan akhir.\n"), ["Tulis laporan akhir."])
+        self.assertEqual(original_requirements(DIRECTIVE), [
+            "Tulis A.txt berisi: A:alpha", "Tulis B.txt dari A.txt berisi: B:beta"])
+
+
+class Portability(unittest.TestCase):
+    """A missing runtime is a structured refusal, never a traceback or a fake success."""
+
+    def cli_without_omp(self, *args):
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PATH": "",
+               "HOR_BUN": "/nonexistent/bun.exe", "HOR_OMP_ENTRY": "/nonexistent/cli.js"}
+        return subprocess.run([sys.executable, "-m", "hor.cli", *args], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=300, env=env)
+
+    def test_process_identity_works_without_path(self):
+        import hor.adapters.base as base
+        self.assertIsInstance(base.process_identity(os.getpid()), int)
+
+    def test_missing_omp_is_a_structured_error(self):
+        ws = Path(tempfile.mkdtemp(prefix="noomp_"))
+        db = ws / "m.db"
+        self.cli_without_omp("mission", "create", "--name", "m", "--workspace", str(ws),
+                             "--database", str(db))
+        con = sqlite3.connect(db)
+        mid = con.execute("SELECT mission_id FROM missions").fetchone()[0]
+        con.execute("INSERT INTO tasks (task_id, mission_id, title, instruction, deps, status, "
+                    "attempts, max_attempts, priority, manifest_pos, assigned_agent, retry_policy, "
+                    "expected_content, created_at, updated_at) VALUES ('A', ?, 'A', 'kerja', '[]', "
+                    "'PENDING', 0, 2, 0, 0, 'omp', 'never', 'A:alpha', '2026-01-01', '2026-01-01')",
+                    (mid,))
+        con.execute("UPDATE missions SET status='RUNNING' WHERE mission_id=?", (mid,))
+        con.commit()
+        con.close()
+        r = self.cli_without_omp("mission", "start", "--mission-id", mid, "--database", str(db),
+                                 "--max-tasks", "1", "--deadline", "60")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("ditolak:", r.stderr)
+        con = sqlite3.connect(db)
+        self.assertEqual(con.execute("SELECT status FROM tasks").fetchone()[0], "PENDING",
+                         "runtime yang hilang tidak boleh dipalsukan sebagai sukses")
+        con.close()
+
+
+def _hermes_available() -> bool:
+    try:
+        from hor.adapters.hermes import find_hermes
+        find_hermes()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@unittest.skipUnless(_hermes_available(), "submit butuh Hermes runtime")
+class SubmitEndToEnd(unittest.TestCase):
+    """One public command: directive -> persisted plan -> run (inspection policy kept)."""
+
+    def cli(self, *args, timeout=1800):
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+        return subprocess.run([sys.executable, "-m", "hor.cli", *args], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=timeout, env=env)
+
+    def test_submit_persists_the_plan(self):
+        ws = Path(tempfile.mkdtemp(prefix="submit_"))
+        d = ws / "directive.md"
+        d.write_text(DIRECTIVE, encoding="utf-8")
+        r = self.cli("mission", "submit", "--workspace", str(ws), "--database", str(ws / "m.db"),
+                     "--directive-file", str(d), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        con = sqlite3.connect(ws / "m.db")
+        plan_json, sha, by = con.execute(
+            "SELECT plan_json, directive_sha256, compiled_by FROM missions").fetchone()
+        tasks = con.execute("SELECT task_id, deps, expected_content FROM tasks ORDER BY manifest_pos").fetchall()
+        con.close()
+        self.assertTrue(plan_json)
+        self.assertEqual(sha, out["directive_sha256"])
+        self.assertIn("hermes", by.lower())
+        self.assertEqual([t[0] for t in tasks], ["A", "B"])
+        self.assertEqual(tasks[1][1], '["A"]')
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

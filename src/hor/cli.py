@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,17 +65,77 @@ def _runner(store: MissionStore, mission: sqlite3.Row, args) -> MissionRunner:
     if not ws.is_dir():
         raise CliError(f"workspace mission tidak ada: {ws}")
     # Only commands that may execute work get a real adapter.
-    adapter = OmpAdapter() if getattr(args, "subcommand", None) in ("start", "resume") else _NoAdapter()
+    may_run = (getattr(args, "subcommand", None) in ("start", "resume")
+               or (getattr(args, "subcommand", None) == "submit" and getattr(args, "run", False)))
+    adapter = OmpAdapter() if may_run else _NoAdapter()
     r = MissionRunner(store, adapter, str(ws), None,
                       getattr(args, "model", None) or "hrt/deepseek-v4.1-flash-1214",
                       acceptance="deterministic", evidence_dir=str(ws / "evidence"))
     for row in store.tasks(mission["mission_id"]):
-        art = Path(ws) / f"{row['task_id']}.txt"
+        art = row["artifact_path"] or str(Path(ws) / f"{row['task_id']}.txt")
         # The expected content is part of the task row, so the manifest is complete
         # and the exact-content check cannot be skipped by a missing parameter.
-        r.register_artifact(row["task_id"], str(art),
+        r.register_artifact(row["task_id"], art,
                             expected_content=row["expected_content"] or None)
+        # HOR-041: the persisted policy decides, so a restart cannot lose it.
+        if row["inspection_required"]:
+            r.inspection_required.add(row["task_id"])
+    if r.inspection_required:
+        r.inspector = _rea_inspector(store, mission["mission_id"], ws)
     return r
+
+
+def _rea_inspector(store: MissionStore, mission_id: str, ws: Path):
+    """REA inspection through the real MCP contract, bound to one mission."""
+    import hashlib
+
+    from .adapters.rea import ReaAdapter
+
+    def snapshot_dir(artifact: str) -> tuple[str, str]:
+        """A directory holding the artifact plus a membership manifest."""
+        art = Path(artifact)
+        snap = Path(ws) / "evidence" / "subjects" / art.stem
+        if snap.is_dir():
+            import shutil
+            shutil.rmtree(snap)
+        snap.mkdir(parents=True, exist_ok=True)
+        import shutil as _sh
+        _sh.copy2(art, snap / art.name)
+        members = []
+        for f in sorted(snap.rglob("*")):
+            if f.is_file():
+                members.append({"path": str(f.relative_to(snap)).replace("\\", "/"),
+                                "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+                                "bytes": f.stat().st_size})
+        (snap / "MANIFEST.json").write_text(json.dumps({"members": members}, indent=2), encoding="utf-8")
+        digest = hashlib.sha256("".join(m["path"] + m["sha256"] for m in members).encode()).hexdigest()
+        return str(snap), digest
+
+    def inspect(task_id: str, artifact: str) -> dict:
+        subject_dir, membership_digest = snapshot_dir(artifact)
+        rea = ReaAdapter()
+        res = rea.call_tool("inspect_artifact", {"path": subject_dir}, timeout=240)
+        content = (res.get("content") or [{}])[0]
+        data = json.loads(content.get("text", "{}")) if content.get("text") else {}
+        if "error" in data:
+            return {"inspection_result": "failed", "error": data["error"].get("code"),
+                    "task_id": task_id}
+        identity = (data.get("subject") or {}).get("identity") or {}
+        coverage = (data.get("normalized_result") or {}).get("coverage") or {}
+        return {
+            "evidence_id": data.get("evidence_id"),
+            "inspection_result": "ok",
+            "task_id": task_id,
+            "mission_id": mission_id,
+            "operation": data.get("operation"),
+            "inspector": "rea",
+            "subject_path": subject_dir,
+            "subject_sha256": identity.get("sha256"),
+            "membership_digest": membership_digest,
+            "coverage": coverage,
+        }
+
+    return inspect
 
 
 class _NoAdapter:
@@ -200,20 +261,21 @@ def cmd_create(args) -> int:
     return EXIT_OK
 
 
-def _run_engine(args) -> int:
-    """start and resume: the same real engine, with persistent ownership."""
+def _run_engine(args, mission_id: str | None = None) -> int:
+    """start, resume and submit --run: the same real engine and ownership."""
+    mission_id = mission_id or args.mission_id
     store = _store(args)
     try:
-        m = _mission(store, args.mission_id)
+        m = _mission(store, mission_id)
         if m["status"] in TERMINAL:
             raise CliError(f"mission sudah terminal: {m['status']}", EXIT_REFUSED)
-        _acquire_runner(store, args.mission_id)
+        _acquire_runner(store, mission_id)
         try:
             r = _runner(store, m, args)
-            res = r.run(args.mission_id, max_tasks=args.max_tasks, deadline_s=args.deadline,
+            res = r.run(mission_id, max_tasks=args.max_tasks, deadline_s=args.deadline,
                         task_timeout_s=args.task_timeout)
         finally:
-            _release_runner(store, args.mission_id)
+            _release_runner(store, mission_id)
     finally:
         store.close()
     human = [f"status: {res.status}"]
@@ -240,7 +302,12 @@ def cmd_submit(args) -> int:
     """hor mission submit: ONE master directive -> a validated mission.
 
     Hermes runtime compiles the directive (native orchestration); the
-    deterministic compiler validates the result. Nothing is executed here.
+    deterministic compiler validates types, graph, containment and requirement
+    coverage. The resulting execution plan is PERSISTED and is the single source
+    of truth: start, resume and recovery never recompile the directive.
+
+    With --run the same command finishes the whole lifecycle, up to the final
+    report, from that one directive.
     """
     from .mission.directive import hermes_compile, validate_hermes_compilation
 
@@ -254,11 +321,13 @@ def cmd_submit(args) -> int:
     if not ws.is_dir():
         raise CliError(f"workspace tidak ada: {ws}")
 
+    # One compilation per mission, and this is it.
     comp = hermes_compile(text, model=args.model)
     plan = validate_hermes_compilation(comp, ws, text)
     if not plan.ok:
         raise CliError("direktif tidak dapat dijalankan: " + "; ".join(plan.errors or
-                       [r.reason for r in plan.requirements if not r.resolved]), EXIT_REFUSED)
+                       [f"{r.req_id}: {r.reason}" for r in plan.requirements if not r.resolved]),
+                       EXIT_REFUSED)
 
     store = _store(args)
     try:
@@ -266,10 +335,23 @@ def cmd_submit(args) -> int:
         for i, task in enumerate(plan.tasks):
             store.add_task(mid, task.task_id, task.task_id, task.instruction,
                            deps=list(task.deps), manifest_pos=i,
-                           expected_content=task.expected_content)
+                           expected_content=task.expected_content,
+                           inspection_required=task.inspector is not None,
+                           artifact_dir=str(ws))
         out = ws / "evidence" / "directive-plan.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(plan.to_json(), encoding="utf-8")
+        directive_path = Path(args.directive_file).resolve() if args.directive_file else None
+        if directive_path is None:
+            directive_path = out.parent / "directive.md"
+            directive_path.write_text(text, encoding="utf-8")
+        store.set_execution_plan(
+            mid, directive_path=str(directive_path), directive_sha256=plan.directive_sha256,
+            plan={"tasks": [vars(t) for t in plan.tasks],
+                  "requirements": [r.to_dict() for r in plan.requirements],
+                  "agents": plan.agents, "hermes_runtime": comp.runtime,
+                  "hermes_exit": comp.exit_code, "hermes_duration_s": comp.duration_s},
+            plan_path=str(out), compiled_by=comp.runtime)
     finally:
         store.close()
     _emit(args, f"mission dibuat dari direktif: {mid}\n"
@@ -279,9 +361,12 @@ def cmd_submit(args) -> int:
           {"mission_id": mid, "runtime": comp.runtime, "hermes_exit": comp.exit_code,
            "hermes_duration_s": comp.duration_s, "directive_sha256": plan.directive_sha256,
            "tasks": [vars(t) for t in plan.tasks],
-           "requirements": [vars(r) for r in plan.requirements],
+           "requirements": [r.to_dict() for r in plan.requirements],
            "plan_path": str(out)})
-    return EXIT_OK
+    if not getattr(args, "run", False):
+        return EXIT_OK
+    # --run: continue the SAME lifecycle to the final report.
+    return _run_engine(args, mission_id=mid)
 
 
 def cmd_status(args) -> int:
@@ -491,6 +576,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-tasks", type=int, default=None)
     sp.add_argument("--model", default=None, help="model Hermes eksplisit")
     sp.add_argument("--directive-file", default=None, help="file direktif (default: stdin)")
+    sp.add_argument("--run", action="store_true", help="selesaikan lifecycle sampai laporan final")
+    sp.add_argument("--deadline", type=int, default=1800)
+    sp.add_argument("--task-timeout", type=int, default=300)
     common(sp, need_mission=False)
     sp.set_defaults(func=cmd_submit)
 
@@ -532,8 +620,12 @@ def main(argv: list[str] | None = None) -> int:
         # refusal with a real message, never as a traceback.
         from .mission.store import StoreError
         from .mission.states import TransitionError
-        if isinstance(e, (StoreError, TransitionError, sqlite3.DatabaseError)):
-            print(f"ditolak: {e}", file=sys.stderr)
+        from .adapters.base import AdapterError
+        if isinstance(e, (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
+                          OSError, subprocess.SubprocessError)):
+            # A missing runtime (OMP, REA, a shell) is an environment problem:
+            # report it structurally instead of faking execution success.
+            print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
             return EXIT_REFUSED
         raise
     except KeyboardInterrupt:

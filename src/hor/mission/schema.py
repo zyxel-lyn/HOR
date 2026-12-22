@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS missions (
     status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     deadline_at TEXT, max_tasks INTEGER, tasks_done INTEGER NOT NULL DEFAULT 0,
     reconciled_at TEXT, completed_at TEXT, note TEXT,
-    runner_pid INTEGER, runner_created_ms INTEGER, report_path TEXT, report_sha256 TEXT);
+    runner_pid INTEGER, runner_created_ms INTEGER, report_path TEXT, report_sha256 TEXT,
+    directive_path TEXT, directive_sha256 TEXT, plan_json TEXT, plan_path TEXT,
+    compiled_at TEXT, compiled_by TEXT);
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
@@ -29,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     max_attempts INTEGER NOT NULL DEFAULT 2, priority INTEGER NOT NULL DEFAULT 0,
     manifest_pos INTEGER NOT NULL DEFAULT 0, assigned_agent TEXT, resource_key TEXT,
     artifact_path TEXT, artifact_sha256 TEXT, verification_id TEXT, expected_content TEXT,
+    inspection_required INTEGER NOT NULL DEFAULT 0, artifact_dir TEXT,
     adjudication TEXT, adjudicated_by TEXT, retry_policy TEXT NOT NULL DEFAULT 'never',
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, error TEXT,
     UNIQUE (mission_id, task_id));

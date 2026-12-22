@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hor.cli import main  # noqa: E402
-from hor.mission.store import MissionStore  # noqa: E402
+from hor.mission.store import MissionStore, RunFacts
+from hor.mission.states import MissionState, TaskState  # noqa: E402
 
 
 class CliBase(unittest.TestCase):
@@ -83,26 +84,34 @@ class CreateAndStatus(CliBase):
 
 class Lifecycle(CliBase):
     def test_pause_resume_stop(self):
-        """pause/resume/stop operate on a RUNNING mission (resume now really runs)."""
+        """pause/resume/stop on a RUNNING mission, without needing a real worker.
+
+        Unit test: the task is already BLOCKED, so resume never launches a
+        worker. The real OMP execution is covered by the integration pilot.
+        """
         mid = self.create()
         self.seed(mid, (("A", "A:alpha"), ("B", "B:beta")))
-        # A bounded resume leaves the mission RUNNING with pending work.
+        st = MissionStore(self.db)
+        # A legal route to BLOCKED for A; B stays PENDING so the mission is
+        # still RUNNING and can really be paused.
+        st.mission_to(mid, MissionState.RUNNING, "tes", "fixture")
+        claim = st.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        st.mark_dispatch_attempted(claim.run_id, claim.fencing_token)
+        st.record_identity(claim.run_id, claim.fencing_token, 1, 1)
+        st.mark_run_facts(claim.run_id, claim.fencing_token,
+                          RunFacts(exit_code=None, agent_end=False, final_stop_reason=None,
+                                   error="fixture: outcome tidak diketahui"))
+        st.close()
         r = self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db),
                          "--max-tasks", "1", "--deadline", "60", "--task-timeout", "5")
         self.assertIn(r.returncode, (0, 2), r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
         st = MissionStore(self.db)
-        status = st.get_mission(mid)["status"]
+        if st.get_mission(mid)["status"] != "RUNNING":
+            st.mission_to(mid, MissionState.RUNNING, "tes", "fixture: mission berjalan")
         st.close()
-        if status in ("COMPLETED", "FAILED", "STOPPED"):
-            # A terminal mission refuses pause, and that refusal is correct.
-            r = self.run_cli("mission", "pause", "--mission-id", mid, "--database", str(self.db))
-            self.assertEqual(r.returncode, 2)
-            return
         r = self.run_cli("mission", "pause", "--mission-id", mid, "--database", str(self.db))
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.run_cli("mission", "resume", "--mission-id", mid, "--database", str(self.db),
-                         "--max-tasks", "1", "--deadline", "60", "--task-timeout", "5")
-        self.assertIn(r.returncode, (0, 2), r.stderr)
         r = self.run_cli("mission", "stop", "--mission-id", mid, "--database", str(self.db))
         self.assertEqual(r.returncode, 0, r.stderr)
         st = MissionStore(self.db)

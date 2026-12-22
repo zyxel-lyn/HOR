@@ -1,0 +1,129 @@
+{
+  "work_package": "FINAL CORRECTION GATE (HOR-041..HOR-043 + portability)",
+  "baseline": "1878dfbe948524aab2e5c2eeee27383bba1cb573",
+  "branch": "feature/hor-v0.2-mission-engine",
+  "provider_model": "hrt/deepseek-v4.1-flash-1214",
+  "suite": {
+    "command": "python -m unittest discover -s tests -t .",
+    "tests": 347,
+    "result": "OK (skipped=1)",
+    "exit": 0
+  },
+  "suite_without_omp": {
+    "result": "OK (skipped=2)",
+    "exit": 0,
+    "note": "PATH kosong + HOR_BUN/HOR_OMP_ENTRY tidak ada: tidak ada traceback, tidak ada eksekusi palsu"
+  },
+  "native_acceptance_positive": {
+    "command": "hor mission submit --directive-file <directive> --run",
+    "directive": "1. Tulis A.txt berisi: A:alpha | 2. Tulis B.txt dari A.txt berisi: B:beta | 3. Tulis C.txt dari B.txt berisi: C:final lalu periksa C.txt dengan REA",
+    "mission_id": "48887ac2-2afc-468b-bfd8-96666e40e7c0",
+    "hermes_runtime_called": true,
+    "hermes_exit": 0,
+    "hermes_duration_s": 16.61,
+    "compilations_for_mission": 1,
+    "tasks": {
+      "A": "VERIFIED",
+      "B": "VERIFIED",
+      "C": "VERIFIED"
+    },
+    "inspection_required": {
+      "C": 1
+    },
+    "evidence": [
+      [
+        "A",
+        "artifact"
+      ],
+      [
+        "B",
+        "artifact"
+      ],
+      [
+        "C",
+        "rea_inspection"
+      ],
+      [
+        "C",
+        "artifact"
+      ]
+    ],
+    "rea_evidence_sha256_prefix": "7d41aed0abea",
+    "receipt": [
+      [
+        "final_report",
+        "delivered"
+      ]
+    ],
+    "mission": "COMPLETED",
+    "continuation": "B CLAIMED 26.691s tepat setelah A VERIFIED 26.69s; C CLAIMED 42.858s setelah B VERIFIED 42.857s",
+    "manual_triggers_between_tasks": 0,
+    "cron_used": false
+  },
+  "negative_inspection": {
+    "command": "hor mission submit ... --run dengan HOR_REA_DIR tidak berisi REA",
+    "exit": 2,
+    "mission": "FAILED",
+    "tasks": {
+      "A": "VERIFIED",
+      "B": "PARTIAL"
+    },
+    "rea_evidence": 0,
+    "receipt": []
+  },
+  "resume": {
+    "plan_unchanged_after_start_and_resume": true,
+    "runs_per_task": [
+      [
+        "A",
+        1
+      ],
+      [
+        "B",
+        1
+      ]
+    ],
+    "mission": "COMPLETED",
+    "note": "compiled_at identik: tidak ada kompilasi ulang; 1 run per task: tidak ada duplikasi worker"
+  },
+  "requirement_coverage": {
+    "two_requirements_one_task": "DITOLAK",
+    "two_requirements_two_tasks": "DITERIMA (A, B terpetakan)",
+    "task_tanpa_requirement_asal": "DITOLAK",
+    "task_id bukan string": "DITOLAK",
+    "deps bukan list of string": "DITOLAK",
+    "siklus dependency": "DITOLAK",
+    "dependency tidak dikenal": "DITOLAK",
+    "requirement unresolved dari Hermes": "DITOLAK"
+  },
+  "before_after": {
+    "test_final_correction.py terhadap baseline 1878dfb": {
+      "HOR-041": "ImportError (set_execution_plan tidak ada) -> sekarang 4 OK",
+      "HOR-042": "7 dari 9 gagal -> sekarang 9 OK",
+      "HOR-043": "ImportError (original_requirements tidak ada) -> sekarang 12 OK",
+      "Portability": "1 error -> sekarang 2 OK",
+      "SubmitEndToEnd": "1 gagal -> sekarang 1 OK"
+    }
+  },
+  "release_candidate": {
+    "wheel": {
+      "built": "hor-0.2.0rc1-py3-none-any.whl",
+      "installed_in_clean_venv": true,
+      "import_version": "0.2.0rc1",
+      "cli": "hor --help exit 0"
+    },
+    "sdist": {
+      "built": "hor-0.2.0rc1.tar.gz",
+      "installed_in_clean_venv": true,
+      "cli": "hor mission --help exit 0"
+    }
+  },
+  "known_limitations": [
+    "engine verifikasi semantik umum masih interface",
+    "watchdog/cron produksi ditunda",
+    "Hermes/REA belum menjadi worker eksekusi task",
+    "exactly-once external delivery tidak diklaim",
+    "eksekusi paralel belum ada",
+    "unit test OMP runtime dipisah ke integration test (HOR_INTEGRATION=1)"
+  ]
+}
