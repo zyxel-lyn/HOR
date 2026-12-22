@@ -114,6 +114,9 @@ class RunFacts:
     capture_truncated: bool = False
     capture_bytes: int = 0
     capture_errors: tuple[str, ...] = ()
+    # Bukti EKSPLISIT dari adapter/runtime bahwa provider yang gagal (tersanitasi).
+    # None = tidak ada bukti; stop reason 'error' saja bukan bukti provider.
+    provider_evidence: str | None = None
 
 
 class MissionStore:
@@ -685,14 +688,14 @@ class MissionStore:
                 error = (f"capture tidak lengkap: truncated={facts.capture_truncated} "
                          f"errors={list(facts.capture_errors)}")
             # Diagnostik PENYEBAB - terpisah dari outcome dan TIDAK mengubah retry.
-            # Disimpan di kolom error hanya bila belum ada pesan yang lebih spesifik,
-            # sehingga tetap terlihat di mission inspect tanpa menimpa error asli.
+            # provider_evidence hanya diisi bila runtime MEMBERI bukti eksplisit:
+            # stop reason 'error' saja tidak cukup.
             cause = classify_cause(facts.exit_code, facts.agent_end, facts.final_stop_reason,
                                    timed_out=facts.timed_out, cancelled=facts.cancelled,
                                    verification_failed=(outcome is not Outcome.SUCCESS
-                                                        and facts.exit_code == 0),
-                                   # stopReason 'error' datang dari lapisan API provider
-                                   provider_error=(facts.final_stop_reason == "error"))
+                                                        and facts.exit_code == 0
+                                                        and facts.final_stop_reason != "error"),
+                                   provider_evidence=getattr(facts, "provider_evidence", None))
             if cause is not FailureCause.UNKNOWN_CAUSE:
                 catatan = f"failure_cause={cause.value}"
                 error = f"{error} | {catatan}" if error else catatan
@@ -848,24 +851,26 @@ class MissionStore:
                 raise StoreError(
                     f"lease task {task_id} milik run {lease['run_id']}, bukan {run_id}")
             # Identitas proses diperiksa LANGSUNG sebelum mutasi apa pun.
-            # Worker yang masih hidup ATAU identitas yang tidak dapat dipastikan
-            # (PID reuse, error pembacaan) selalu DITOLAK: resolusi tidak boleh
-            # berjalan di atas proses yang mungkin masih bekerja.
-            from .recovery import _pid_state
-            alive, reused = _pid_state(r["worker_pid"], r["worker_created_epoch_ms"])
-            if alive:
+            # Empat keadaan dibedakan: hanya DEAD_CONFIRMED yang boleh dilanjutkan.
+            # IDENTITY_UNKNOWN (akses ditolak, gagal baca) TIDAK dianggap mati.
+            from .recovery import IdentityState, pid_identity
+            worker = pid_identity(r["worker_pid"], r["worker_created_epoch_ms"])
+            if worker is IdentityState.ALIVE:
                 raise StoreError(
                     f"worker run {run_id} (pid {r['worker_pid']}) masih hidup: resolusi ditolak")
-            if reused:
+            if worker is IdentityState.PID_REUSED:
                 raise StoreError(
                     f"pid {r['worker_pid']} sudah dipakai proses lain (PID reuse): identitas tidak pasti")
+            if worker is IdentityState.IDENTITY_UNKNOWN:
+                raise StoreError(
+                    f"identitas worker run {run_id} (pid {r['worker_pid']}) tidak dapat dipastikan: "
+                    f"resolusi ditolak (tidak ada bukti proses mati)")
             if lease is not None:
-                owner_alive, owner_reused = _pid_state(lease["owner_pid"],
-                                                       lease["owner_created_epoch_ms"])
-                if owner_alive or owner_reused:
+                owner = pid_identity(lease["owner_pid"], lease["owner_created_epoch_ms"])
+                if owner is not IdentityState.DEAD_CONFIRMED:
                     raise StoreError(
-                        f"runner/owner pid {lease['owner_pid']} masih hidup atau identitasnya "
-                        f"tidak pasti: resolusi ditolak")
+                        f"runner/owner pid {lease['owner_pid']} berstatus {owner.value}: "
+                        f"resolusi ditolak (harus terbukti mati)")
             # Dependency: task yang bergantung pada task ini tidak boleh sudah berjalan
             # dari hasil yang belum sah.
             dependents = self._con.execute(
@@ -880,12 +885,23 @@ class MissionStore:
             if decision not in ("rearm", "cancel", "accept-partial"):
                 raise StoreError(
                     f"keputusan tidak sah: {decision!r} (rearm|cancel|accept-partial)")
+            # Aktor: hanya peran owner yang dikenal boleh melakukan adjudikasi ini.
+            if actor not in OWNER_ACTORS:
+                raise StoreError(f"aktor {actor!r} tidak diizinkan (owner: {sorted(OWNER_ACTORS)})")
+            # Task state yang sah: VERIFIED tidak pernah dibuka kembali.
+            if TaskState(t["status"]) in (TaskState.VERIFIED, TaskState.CANCELLED):
+                raise StoreError(
+                    f"task {task_id} berstatus {t['status']}: resolusi tidak diizinkan")
             if decision == "rearm" and int(t["attempts"]) >= int(t["max_attempts"]):
                 raise StoreError(
                     f"budget retry habis ({t['attempts']}/{t['max_attempts']}): rearm ditolak, "
                     f"gunakan cancel atau accept-partial")
             frm = TaskState(t["status"])
             now = utcnow()
+            # Lease dan resource lock dibersihkan ATOMIK bersama mutasi task.
+            # Raw run facts dan evidence TIDAK disentuh: resolusi dicatat terpisah.
+            self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
+            self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
             if decision == "rearm":
                 self._con.execute("UPDATE runs SET status='CANCELLED', error=? WHERE run_id=?",
                                   ("owner rearm: " + reason, run_id))

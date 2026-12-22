@@ -20,35 +20,31 @@ class FailureCause(str, Enum):
 
 def classify_cause(exit_code, agent_end, final_stop_reason, *,
                    timed_out: bool = False, cancelled: bool = False,
-                   usage_total_tokens: int | None = None,
-                   repeated_error: bool = False, verification_failed: bool = False,
-                   provider_error: bool = False) -> FailureCause:
-    """Tentukan penyebab kegagalan dari fakta mentah.
+                   verification_failed: bool = False,
+                   provider_evidence: str | None = None) -> FailureCause:
+    """Tentukan penyebab kegagalan dari fakta mentah yang EKSPLISIT.
 
-    Bukti provider yang dipakai (semua harus bisa dilihat di fakta run):
-    - errornya berulang ATAU usage 0 token pada stream error,
-    - final_stop_reason == 'error',
-    - exit_code tidak 0 / agent_end False.
+    ``provider_evidence`` adalah bukti eksplisit dari adapter/runtime bahwa
+    provider yang gagal (mis. pesan error tersanitasi dari lapisan API).
+    ``final_stop_reason == 'error'`` SENDIRIAN bukan bukti provider failure:
+    itu bisa berasal dari executor, tool, atau kesalahan lain.
 
-    Catatan: TIDAK ADA bukti di sini yang boleh dipakai untuk menyimpulkan
-    bahwa task aman diulang. Itu tetap keputusan outcome + retry policy.
+    Tidak ada bukti di sini yang boleh dipakai untuk menyimpulkan bahwa task
+    aman diulang. Itu tetap keputusan outcome + retry policy.
     """
     if cancelled:
         return FailureCause.CANCELLED
     if timed_out:
         return FailureCause.TIMEOUT
 
-    if final_stop_reason == "error":
-        # provider gagal melayani bila stream error tanpa token terpakai
-        if provider_error or repeated_error or usage_total_tokens == 0:
-            return FailureCause.PROVIDER_FAILURE
-        return FailureCause.UNKNOWN_CAUSE
+    if verification_failed:
+        # Kegagalan pada tahap verifikasi, bukan pada eksekusi worker.
+        return FailureCause.TASK_FAILURE
 
-    if exit_code == 0 and agent_end:
-        if verification_failed:
-            return FailureCause.TASK_FAILURE
-        return FailureCause.UNKNOWN_CAUSE
+    if provider_evidence:
+        return FailureCause.PROVIDER_FAILURE
 
+    # stop reason error tanpa bukti provider: jangan menebak.
     return FailureCause.UNKNOWN_CAUSE
 
 

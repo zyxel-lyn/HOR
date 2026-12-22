@@ -11,13 +11,12 @@ from hor.mission.worker import Outcome, RetryPolicy, classify, may_retry  # noqa
 
 
 class FailureCauseTests(unittest.TestCase):
-    def test_provider_error_with_zero_usage(self):
-        c = classify_cause(1, True, "error", usage_total_tokens=0)
-        self.assertIs(c, FailureCause.PROVIDER_FAILURE)
-
-    def test_provider_error_repeated(self):
-        c = classify_cause(1, True, "error", repeated_error=True)
-        self.assertIs(c, FailureCause.PROVIDER_FAILURE)
+    def test_provider_evidence_required(self):
+        # stop reason error SENDIRIAN bukan bukti provider
+        self.assertIs(classify_cause(1, True, "error"), FailureCause.UNKNOWN_CAUSE)
+        # bukti eksplisit -> PROVIDER_FAILURE
+        self.assertIs(classify_cause(1, True, "error", provider_evidence="429 kuota"),
+                      FailureCause.PROVIDER_FAILURE)
 
     def test_timeout_has_priority(self):
         self.assertIs(classify_cause(None, False, None, timed_out=True), FailureCause.TIMEOUT)
@@ -42,7 +41,7 @@ class FailureCauseTests(unittest.TestCase):
         o = classify(1, True, "error", answer="", retry_policy=RetryPolicy.NEVER)
         self.assertIs(o, Outcome.OUTCOME_UNKNOWN)
         self.assertFalse(may_retry(o, RetryPolicy.NEVER))
-        self.assertIs(classify_cause(1, True, "error", usage_total_tokens=0),
+        self.assertIs(classify_cause(1, True, "error", provider_evidence="API error"),
                       FailureCause.PROVIDER_FAILURE)
 
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 
 from .states import MissionState, TaskState
 
@@ -62,29 +63,51 @@ class RecoveryPlan:
         return [v for v in self.verdicts if v.verdict in (BLOCKED, FACTS_UNKNOWN)]
 
 
-def _pid_state(pid: int | None, created_epoch_ms: int | None) -> tuple[bool, bool]:
-    """Return (alive, reused) for a recorded worker identity.
+class IdentityState(str, Enum):
+    """Hasil pemeriksaan identitas proses, empat keadaan yang tidak boleh dicampur."""
 
-    A PID that exists with a DIFFERENT creation time is a different process
-    (PID reuse), so it is not our worker. If identity cannot be determined the
-    answer is conservative: alive=True so nothing is ever killed or retried.
+    DEAD_CONFIRMED = "DEAD_CONFIRMED"   # proses terbukti tidak ada
+    ALIVE = "ALIVE"                     # proses ada dengan creation time yang cocok
+    PID_REUSED = "PID_REUSED"           # PID ada tetapi milik proses LAIN
+    IDENTITY_UNKNOWN = "IDENTITY_UNKNOWN"  # tidak dapat dibaca (akses ditolak, dll)
+
+
+def _pid_state(pid: int | None, created_epoch_ms: int | None) -> tuple[bool, bool]:
+    """Return (alive, reused) untuk kompatibilitas pemanggil lama.
+
+    Dibangun di atas :func:`pid_identity`; hanya untuk kode lama.
+    Kode baru WAJIB memakai pid_identity agar IDENTITY_UNKNOWN tidak bisa
+    tertukar dengan DEAD_CONFIRMED.
+    """
+    st = pid_identity(pid, created_epoch_ms)
+    return st in (IdentityState.ALIVE, IdentityState.IDENTITY_UNKNOWN), \
+        st is IdentityState.PID_REUSED
+
+
+def pid_identity(pid: int | None, created_epoch_ms: int | None) -> IdentityState:
+    """Klasifikasi identitas proses secara konservatif.
+
+    Aturan keras: kegagalan MEMBACA identitas bukan bukti proses MATI.
+    Hanya ProcessGone (proses terbukti tidak ada) yang menghasilkan DEAD_CONFIRMED.
     """
     if not pid:
-        return False, False
+        # Tidak ada identitas tercatat: tidak dapat diklaim mati.
+        return IdentityState.IDENTITY_UNKNOWN
+    from hor.adapters.base import AdapterError, ProcessGone, process_identity
     try:
-        from hor.adapters.base import AdapterError, process_identity
-        try:
-            actual = process_identity(pid)
-        except AdapterError:
-            return False, False          # no such process
+        actual = process_identity(int(pid))
+    except ProcessGone:
+        return IdentityState.DEAD_CONFIRMED
+    except AdapterError:
+        return IdentityState.IDENTITY_UNKNOWN     # akses ditolak / powershell gagal
     except Exception:  # noqa: BLE001
-        return True, False               # cannot tell: assume alive, do nothing
+        return IdentityState.IDENTITY_UNKNOWN
     if created_epoch_ms is None:
-        return True, False
-    # creation times can differ by a few ms between APIs
-    if abs(actual - created_epoch_ms) <= 2000:
-        return True, False
-    return False, True
+        # PID ada tetapi creation time tidak tercatat: tidak dapat memastikan milik siapa.
+        return IdentityState.IDENTITY_UNKNOWN
+    if abs(actual - created_epoch_ms) <= 2000:    # toleransi beda API
+        return IdentityState.ALIVE
+    return IdentityState.PID_REUSED
 
 
 def plan_recovery(con: sqlite3.Connection, mission_id: str,

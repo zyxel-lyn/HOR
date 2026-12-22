@@ -135,9 +135,16 @@ class MissionRunner:
             res.status = "COMPLETED"
             res.report_path = self._write_report(res)
             return res
-        elif MissionState(m["status"]) in (MissionState.PAUSED, MissionState.BLOCKED):
-            self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "resume dari " + m["status"])
+        elif MissionState(m["status"]) is MissionState.PAUSED:
+            # Pause/resume: transisi sah PAUSED -> RUNNING (MISSION_ALLOWED).
+            self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "resume dari PAUSED")
             # lanjutkan eksekusi (jangan return di sini)
+        elif MissionState(m["status"]) is MissionState.BLOCKED:
+            # BLOCKED bukan izin untuk mencoba lagi: harus lewat owner resolution.
+            res.status = "BLOCKED"
+            res.reason = ("mission BLOCKED: selesaikan lewat 'mission resolve "
+                          "--task-id ... --run-id ... --decision ...' sebelum start/resume")
+            return res
         elif MissionState(m["status"]) is not MissionState.RUNNING:
             res.status = m["status"]
             res.reason = "mission tidak RUNNING: " + m["status"]

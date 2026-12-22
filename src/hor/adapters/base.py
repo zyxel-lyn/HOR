@@ -20,6 +20,18 @@ class AdapterError(RuntimeError):
     """Raised when an adapter cannot honour a request."""
 
 
+class ProcessGone(AdapterError):
+    """Proses terbukti tidak ada (bukan sekadar tidak dapat dibaca).
+
+    Dibedakan dari AdapterError biasa agar pemanggil tidak pernah menyimpulkan
+    "mati" dari kegagalan pembacaan identitas.
+    """
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"proses {pid} tidak ada")
+        self.pid = pid
+
+
 @dataclass(frozen=True)
 class WorkerHandle:
     """A launched worker process and where its raw output goes."""
@@ -47,12 +59,18 @@ def process_identity(pid: int) -> int:
     """Creation time in epoch ms for ``pid``.
 
     Used to defeat PID reuse: a matching PID with a different creation time is a
-    different process. Raises AdapterError when the process cannot be queried.
+    different process.
+
+    Raises ProcessGone when the process provably does not exist, and
+    AdapterError when its identity merely cannot be read (access denied,
+    powershell failure). The two are never merged: "cannot tell" is not "dead".
     """
     try:
         import psutil  # type: ignore
         try:
             return int(psutil.Process(pid).create_time() * 1000)
+        except psutil.NoSuchProcess as e:
+            raise ProcessGone(pid) from e
         except psutil.Error as e:
             raise AdapterError(f"tidak dapat membaca creation time pid {pid}: {e}") from e
     except ImportError:
@@ -84,7 +102,12 @@ def process_identity(pid: int) -> int:
             raise AdapterError(f"process_identity: gagal menjalankan powershell: {e}") from e
         raw = out.stdout.strip()
         if not raw.isdigit():
-            raise AdapterError(f"tidak dapat membaca creation time pid {pid}")
+            # powershell berjalan tetapi tidak memberi creation time:
+            # proses tidak ada ATAU tidak terbaca. Kita TIDAK menyimpulkannya.
+            if out.returncode == 0 and raw == "":
+                raise ProcessGone(pid)
+            raise AdapterError(f"tidak dapat membaca creation time pid {pid} "
+                               f"(output {raw[:40]!r}, exit {out.returncode})")
         # FILETIME (100ns sejak 1601) -> epoch ms
         return int(raw) // 10000 - 11644473600000
     raise AdapterError("process_identity: platform tidak didukung")
