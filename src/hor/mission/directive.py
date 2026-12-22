@@ -225,6 +225,25 @@ def _tokens(s: str) -> set[str]:
 _REA_WORDS = re.compile(r"\b(rea|inspect|inspeksi|periksa)\b", re.IGNORECASE)
 
 
+def owner_acceptance(directive: str) -> dict[str, str]:
+    """Literal acceptance criteria the Owner wrote, per artifact.
+
+    These are the Owner's words, extracted verbatim. Hermes may not replace
+    them: a compiled task that disagrees is refused before dispatch.
+    """
+    out: dict[str, str] = {}
+    for text in original_requirements(directive):
+        stem = _artifact_of(text)
+        m = _CONTENT.search(text)
+        if stem and m:
+            value = m.group("content").strip().rstrip(".,;")
+            if stem in out and out[stem] != value:
+                out[stem] = ""          # contradictory Owner criteria: unusable
+            else:
+                out[stem] = value
+    return out
+
+
 def _owner_requires_rea(directive: str, task_id: str) -> bool:
     """An Owner requirement for REA is not Hermes's to drop.
 
@@ -324,6 +343,15 @@ def validate_hermes_compilation(compilation: HermesCompilation, artifact_dir: st
         if not isinstance(instruction, str) or not instruction.strip():
             plan.errors.append(f"instruction {tid} kosong")
             continue
+        owner_expected = owner_acceptance(directive).get(tid) if directive else None
+        if owner_expected is not None:
+            if not owner_expected:
+                plan.errors.append(f"{tid}: acceptance criteria Owner bertentangan")
+            elif expected is not None and expected != owner_expected:
+                plan.errors.append(
+                    f"{tid}: Hermes mengubah acceptance criteria Owner "
+                    f"({expected!r} != {owner_expected!r})")
+            expected = owner_expected   # the Owner's literal criterion wins
         plan.tasks.append(PlannedTask(
             task_id=tid, instruction=instruction.strip(), deps=tuple(deps),
             expected_content=expected,

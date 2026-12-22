@@ -304,6 +304,81 @@ class Hor043RequirementCoverage(unittest.TestCase):
             "Tulis A.txt berisi: A:alpha", "Tulis B.txt dari A.txt berisi: B:beta"])
 
 
+class Hor042ActualArtifact(Base):
+    """The manifest is a claim: the actual snapshot files are verified."""
+
+    def _case(self, tamper):
+        r, c = self.dispatched_run()
+        subject = self.ws / ".hor_subjects" / c.run_id / "A"
+        subject.mkdir(parents=True)
+        artifact = self.ws / "A.txt"
+        import shutil
+        shutil.copy2(artifact, subject / "A.txt")
+        sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        members = [{"path": "A.txt", "sha256": sha, "bytes": artifact.stat().st_size}]
+        (subject / "MANIFEST.json").write_text(json.dumps(
+            {"run_id": c.run_id, "artifact_sha256": sha, "members": members}), encoding="utf-8")
+        tamper(subject)
+        r.inspection_required = {"A"}
+        r.inspector = lambda tid, art, ctx: {
+            "evidence_id": "ev_1", "inspection_result": "ok", "task_id": "A",
+            "mission_id": self.mid, "run_id": c.run_id, "fencing_token": c.fencing_token,
+            "inspector": "rea", "operation": "inspect_artifact",
+            "subject_path": str(subject), "subject_sha256": _sha("rea")}
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        return self.store.get_task("A")["status"]
+
+    def test_intact_snapshot_is_verified(self):
+        self.assertEqual(self._case(lambda s: None), "VERIFIED")
+
+    def test_missing_file_is_refused(self):
+        self.assertEqual(self._case(lambda s: (s / "A.txt").unlink()), "PARTIAL")
+
+    def test_changed_content_with_valid_manifest_is_refused(self):
+        self.assertEqual(self._case(lambda s: (s / "A.txt").write_text("A:lain")), "PARTIAL")
+
+    def test_size_mismatch_is_refused(self):
+        self.assertEqual(self._case(lambda s: (s / "A.txt").write_text("A:alpha!!")), "PARTIAL")
+
+    def test_extra_unlisted_file_is_refused(self):
+        self.assertEqual(self._case(lambda s: (s / "EXTRA.txt").write_text("x")), "PARTIAL")
+
+
+class Hor043OwnerAcceptance(unittest.TestCase):
+    """Hermes may not change the Owner's literal acceptance criteria."""
+
+    def compile(self, tasks, directive):
+        comp = HermesCompilation(tasks=tasks, unresolved=[], raw_answer="", runtime="hermes",
+                                 exit_code=0, duration_s=1.0)
+        return validate_hermes_compilation(comp, tempfile.mkdtemp(prefix="oa_"), directive)
+
+    def test_hermes_cannot_change_owner_criteria(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:WRONG",
+                              "deps": [], "expected_content": "A:WRONG"}],
+                            "1. Tulis A.txt berisi: A:alpha\n")
+        self.assertFalse(plan.ok)
+        self.assertTrue(any("acceptance criteria Owner" in e for e in plan.errors))
+
+    def test_owner_criteria_win_when_hermes_omits_them(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt", "deps": []}],
+                            "1. Tulis A.txt berisi: A:alpha\n")
+        self.assertTrue(plan.ok, plan.errors)
+        self.assertEqual(plan.tasks[0].expected_content, "A:alpha")
+
+    def test_matching_compilation_is_accepted(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha",
+                              "deps": [], "expected_content": "A:alpha"}],
+                            "1. Tulis A.txt berisi: A:alpha\n")
+        self.assertTrue(plan.ok, plan.errors)
+
+    def test_contradictory_owner_criteria_are_refused(self):
+        plan = self.compile([{"task_id": "A", "instruction": "Tulis A.txt", "deps": [],
+                              "expected_content": "A:satu"}],
+                            "1. Tulis A.txt berisi: satu\n\nA.txt berisi: dua\n")
+        self.assertFalse(plan.ok)
+
+
 class Portability(unittest.TestCase):
     """A missing runtime is a structured refusal, never a traceback or a fake success."""
 

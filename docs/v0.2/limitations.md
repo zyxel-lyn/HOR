@@ -11,7 +11,7 @@ instead, so nothing here is mistaken for a finished capability.
 | Watchdog / production cron | DEFERRED, disabled | bounded invocation with deadline; the owner or an external scheduler decides when to run again |
 | Hermes and REA as task-executing workers | DEFERRED | Hermes orchestrates and adjudicates; REA inspects evidence |
 | Exactly-once external delivery | NOT CLAIMED | idempotent receipt with a stable key; the transport decides actual delivery |
-| Parallel task execution | NOT IMPLEMENTED | sequential continuation only |
+| Parallel task execution | NOT IMPLEMENTED | sequential continuation only (WP-10 pilot: A -> B -> C berurutan) |
 | Crash recovery for every window during an active worker | PARTIAL | windows are classified; unknown outcomes block instead of retrying |
 
 ## Known platform constraints

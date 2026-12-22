@@ -483,11 +483,39 @@ class MissionRunner:
             manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             return "MANIFEST.json tidak valid"
-        members = manifest.get("members") or []
+        members = manifest.get("members")
+        if not isinstance(members, list) or not members:
+            return "manifest subject tanpa daftar anggota"
         artifact_sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
-        hashes = {m.get("sha256") for m in members if isinstance(m, dict)}
-        if artifact_sha not in hashes:
+        artifact_size = Path(artifact).stat().st_size
+        # The manifest is a claim, not proof: every listed member must EXIST in
+        # the snapshot with the recorded path, size and SHA-256.
+        listed: dict[str, dict] = {}
+        for m in members:
+            if not isinstance(m, dict) or not m.get("path") or not m.get("sha256"):
+                return "entri manifest subject malformed"
+            listed[str(m["path"]).replace("\\", "/")] = m
+        if not any(m.get("sha256") == artifact_sha and int(m.get("bytes", -1)) == artifact_size
+                   for m in listed.values()):
             return "artefak tidak ada di dalam subject manifest (keanggotaan tidak terbukti)"
+        actual: dict[str, dict] = {}
+        for f in sorted(subject.rglob("*")):
+            if f.is_file() and f.name != "MANIFEST.json":
+                rel = f.relative_to(subject).as_posix()
+                data = f.read_bytes()
+                actual[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        missing = sorted(set(listed) - set(actual))
+        if missing:
+            return f"file di manifest subject HILANG dari snapshot: {missing}"
+        extra = sorted(set(actual) - set(listed))
+        if extra:
+            return f"file di snapshot tidak tercatat di manifest: {extra}"
+        for rel, real in actual.items():
+            want = listed[rel]
+            if real["sha256"] != str(want["sha256"]).lower():
+                return f"isi file BERUBAH: {rel} (manifest {str(want['sha256'])[:12]} != aktual {real['sha256'][:12]})"
+            if int(want.get("bytes", -1)) != real["bytes"]:
+                return f"ukuran file berbeda: {rel} (manifest {want.get('bytes')} != aktual {real['bytes']})"
         if manifest.get("run_id") not in (None, claim.run_id):
             return "manifest subject milik run lain"
         if manifest.get("artifact_sha256") not in (None, artifact_sha):

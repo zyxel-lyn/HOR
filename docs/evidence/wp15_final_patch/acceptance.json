@@ -1,0 +1,70 @@
+{
+  "work_package": "FINAL PATCH (HOR-042 actual artifact verification, HOR-043 owner acceptance criteria)",
+  "baseline": "971361d42e265465e82ba4a3e812670c2537e3b3",
+  "branch": "feature/hor-v0.2-mission-engine",
+  "hor042": {
+    "counterexample_before": {
+      "file dihapus": "VERIFIED",
+      "isi berubah": "VERIFIED",
+      "ukuran berbeda": "VERIFIED"
+    },
+    "after": {
+      "kontrol utuh": "VERIFIED",
+      "file dihapus": "PARTIAL",
+      "isi berubah": "PARTIAL",
+      "ukuran berbeda": "PARTIAL",
+      "file tambahan": "PARTIAL"
+    },
+    "checks": [
+      "keberadaan file aktual",
+      "path",
+      "ukuran",
+      "SHA-256",
+      "membership manifest",
+      "manifest tidak menggantikan pemeriksaan artefak aktual"
+    ],
+    "public_cli_real_rea": {
+      "exit": 0,
+      "task": "VERIFIED",
+      "evidence": 2,
+      "receipt": "final_report delivered",
+      "mission": "COMPLETED"
+    }
+  },
+  "hor043": {
+    "counterexample_before": "Owner A:alpha, Hermes A:WRONG -> plan diterima, expected_content tersimpan A:WRONG",
+    "after": {
+      "hermes berbeda dari owner": "DITOLAK sebelum dispatch",
+      "hermes tanpa expected_content": "Owner menang (A:alpha)",
+      "hermes sesuai owner": "DITERIMA",
+      "owner bertentangan sendiri": "DITOLAK"
+    },
+    "public_cli": {
+      "exit": 2,
+      "missions_written": 0,
+      "message": "A: Hermes mengubah acceptance criteria Owner ('A:WRONG' != 'A:alpha')"
+    }
+  },
+  "delegation": {
+    "agent": "OMP",
+    "model": "hrt/deepseek-v4.1-flash-1214",
+    "exit": 0,
+    "agent_end": true,
+    "stop": "stop",
+    "task": "satu suntingan sempit di docs/v0.2/limitations.md",
+    "hermes_review": "git diff diverifikasi: tepat satu baris berubah"
+  },
+  "suite": {
+    "command": "python -m unittest discover -s tests -t .",
+    "tests": 366,
+    "result": "OK (skipped=1)",
+    "exit": 0
+  },
+  "commit_under_test": "971361d42e265465e82ba4a3e812670c2537e3b3",
+  "known_limitations": [
+    "semantic verification engine masih interface",
+    "watchdog ditunda",
+    "Hermes/REA belum worker eksekusi task",
+    "exactly-once delivery tidak diklaim"
+  ]
+}
