@@ -32,9 +32,15 @@ tests, 428 passed, 1 skipped and 1 failed
 (`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`,
 which invokes `hermes -z` without an explicit model).
 
-`hor doctor` checks the database path, the workspace, OMP availability and
-whether the database opens. It exits 2 if anything is missing, and it never
-creates work.
+`hor doctor` prints one line per check and exits 2 when any performed check
+fails. It checks that the `--database` path is absolute, that its parent
+directory exists, and that the database file exists; only when that file already
+exists does it try to open it as a mission store. Workspace existence and
+writability are checked only when `--workspace` is given, and are left out
+otherwise. The OMP check is launcher discovery through `find_omp()`: an explicit
+`HOR_OMP_CLI` is accepted without testing whether that executable exists, so
+`[OK] OMP tersedia` is not proof that OMP can run. `doctor` never creates a
+missing database, never launches a worker, and does not check Hermes or REA.
 
 ## Environment variables
 

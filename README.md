@@ -232,7 +232,7 @@ CLI surface (from `hor.cli.build_parser()`):
 | `hor mission status` / `inspect` / `report` | observe tasks, runs, evidence, report |
 | `hor mission pause` / `stop` | lifecycle control (pause stops new dispatch) |
 | `hor mission resolve` | owner decision on a blocked or orphaned run |
-| `hor doctor` | check database path, workspace, OMP availability |
+| `hor doctor` | check the database path, parent directory and file (opening it if present), optional workspace access, and OMP launcher discovery |
 
 Every command takes `--database <abs path>` and (except `create`/`submit`/`doctor`)
 `--mission-id <id>`. `--json` is available everywhere. Exit codes: 0 success,
