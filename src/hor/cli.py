@@ -6,9 +6,10 @@ human-readable and ``--json`` output, and returns a meaningful exit code.
 
 Exit codes:
   0  success
-  1  usage error (bad arguments, unknown mission)
-  2  refused by the engine (blocked, live owner, unsafe state)
-  3  terminal failure (mission failed)
+  1  usage error reported by the command itself (bad argument value,
+     unknown mission, missing manifest)
+  2  refused by the engine (blocked, live owner, unsafe state) or
+     rejected by the argument parser
 """
 from __future__ import annotations
 

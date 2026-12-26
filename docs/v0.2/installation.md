@@ -4,10 +4,10 @@
 
 | Requirement | Notes |
 |---|---|
-| Python 3.11+ | tested on 3.14 |
+| Python 3.10+ | minimum from `requires-python` in `pyproject.toml`; tested on 3.14 |
 | `psutil` | optional; used for process identity on non-Windows |
 | OMP | only needed to execute tasks (`hor mission start`) |
-| REA | only needed when a manifest requires inspection |
+| REA | only needed when a task requires inspection (`mission submit` compiles an inspection requirement; `mission create --manifest` does not store one) |
 | Hermes CLI | only needed for `hor mission submit` (directive compilation) |
 
 ## Install
@@ -26,6 +26,11 @@ This installs the `hor` command (`hor.cli:main`).
 hor doctor --database "$PWD/mission.db" --workspace "$PWD"
 python -m unittest discover -s tests -t .
 ```
+
+`python -m unittest discover -s tests -t .` on the v0.2.0 baseline reported 430
+tests, 428 passed, 1 skipped and 1 failed
+(`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`,
+which invokes `hermes -z` without an explicit model).
 
 `hor doctor` checks the database path, the workspace, OMP availability and
 whether the database opens. It exits 2 if anything is missing, and it never

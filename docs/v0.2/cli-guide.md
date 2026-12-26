@@ -4,8 +4,8 @@ Every command needs an explicit mission id and an absolute database path
 (except `create`/`submit`/`doctor`, which create or inspect one). `--json` is
 available everywhere.
 
-Exit codes: `0` success, `1` usage error, `2` refused by the engine,
-`3` terminal failure.
+Exit codes: `0` success, `1` usage error reported by the command itself,
+`2` refused by the engine or rejected by the argument parser.
 
 ## Create a mission
 

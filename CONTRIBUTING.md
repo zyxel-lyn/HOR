@@ -3,7 +3,7 @@
 ## Setup
 
 ```powershell
-git clone https://github.com/<owner>/HOR.git
+git clone https://github.com/zyxel-lyn/HOR.git
 cd HOR
 pip install -e ".[dev]"
 Copy-Item config\hor.example.env .env
