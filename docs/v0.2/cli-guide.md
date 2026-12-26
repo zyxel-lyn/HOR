@@ -1,8 +1,20 @@
 # CLI Guide
 
-Every command needs an explicit mission id and an absolute database path
-(except `create`/`submit`/`doctor`, which create or inspect one). `--json` is
-available everywhere.
+Every mission subcommand takes an absolute `--database` path. `mission create`
+and `mission submit` do not need a mission id, because they create the mission;
+`doctor` is a top-level command and needs none either. Every other mission
+subcommand requires `--mission-id`. `--json` is available everywhere.
+
+Except for `mission create` and `mission submit`, every mission subcommand opens
+the store before it validates anything, so when `--database` points at a file
+that does not exist yet the store is created first and the command fails
+afterwards. Measured: `start`, `resume`, `pause`, `stop`, `status`, `inspect`
+and `report` exit 1 with `mission tidak ditemukan`; `resolve` exits 2 with
+`StoreError: mission tidak ada`. All eight leave the database behind, provided its
+parent directory already exists; if the parent directory is missing the store
+cannot be created and the command exits 1 with `direktori database tidak ada`
+without creating anything. `doctor` behaves differently: it refuses a missing
+database (exit 2) and creates nothing.
 
 Exit codes: `0` success, `1` usage error reported by the command itself,
 `2` refused by the engine or rejected by the argument parser.

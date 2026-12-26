@@ -110,9 +110,24 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#\s][^=]*=' } | ForEach-Objec
 }
 ```
 
-That snippet was run on Windows 11 with PowerShell 5.1: after it, `HOR_WORKSPACE`
-is set and `load_config()` returns without error. With only `HOR_WORKSPACE` set,
-`cfg.warnings` lists the missing OMP and REA configuration; HOR still loads.
+That snippet was run on Windows 11 with PowerShell 5.1, with the paths already
+edited to that machine: after it, `HOR_WORKSPACE` is set and `load_config()`
+returns without error. With only `HOR_WORKSPACE` set, `cfg.warnings` lists the
+missing OMP and REA configuration; HOR still loads.
+
+The run applies **after the paths in the copied file have been edited to match
+your system**. Loading successfully only means the variables are set and the
+configured paths are absolute; `load_config()` does not check that those
+directories, executables or model files exist, with one exception: a
+`HOR_WORKSPACE` that is not an existing directory is rejected. A value such as
+`C:/Users/<user>/AppData/Local/hermes` taken straight from
+`config/hor.example.env` loads without error while the directory does not exist.
+A successful load is therefore not evidence that Hermes, OMP or REA are
+installed or usable. `hor doctor` answers part of that question only: it checks
+the database path, whether the database file exists, and, when `--workspace` is
+given, that the directory exists and is writable. It accepts a configured
+`HOR_OMP_CLI` without testing that the file exists. It checks neither Hermes nor
+REA.
 
 Running HOR without installing the package: the package has no `__main__` module,
 so `python -m hor` fails. Use the module entry point from the repository root
@@ -242,6 +257,18 @@ whitespace-only string is accepted here, while `mission submit` strips it.
 that name is ignored. Only `mission submit` sets the flag (from the compiled
 plan). This is a documented defect; the engine is not changed in this
 documentation release.
+
+`max_attempts` is also stored without validation, and the store column is
+declared `INTEGER`. A JSON string that SQLite can read as a number is converted
+on the way in, so `"max_attempts": "3"` behaves like `3`. A string it cannot read
+as a number, for example `"banana"` or `""`, is kept as TEXT. Task claiming then
+compares that text with an integer, raises
+`TypeError: '>=' not supported between instances of 'int' and 'str'`, and the
+mission stays `RUNNING` with its task still `PENDING` and no run recorded.
+`mission start` and `mission resume` report `status: BOUNDED` and exit 0 in that
+state, so a repeated call looks like progress while nothing moves. Supply a
+positive integer for `max_attempts`; nothing validates or repairs the value, and
+a mission already in this state is not recovered by rerunning `start`.
 
 ## Testing status
 
