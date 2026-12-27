@@ -45,8 +45,8 @@ missing database, never launches a worker, and does not check Hermes or REA.
 
 ## Migrating from HOR
 
-Herompea is the current name of the project previously published as HOR. Two
-things changed and one did not:
+Herompea is the current name of the project previously published as HOR. Three
+items changed and three did not:
 
 | Item | HOR (old) | Herompea (new) |
 |---|---|---|
