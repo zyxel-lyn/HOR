@@ -5,7 +5,7 @@
 | Requirement | Notes |
 |---|---|
 | Python 3.10+ | minimum from `requires-python` in `pyproject.toml`; tested on 3.14 |
-| `psutil` | optional; used for process identity on non-Windows |
+| `psutil` | optional; tried first for process identity on every platform. On Windows a PowerShell fallback is used when it is absent. Behaviour on non-Windows platforms is not measured |
 | OMP | only needed to execute tasks (`hor mission start`) |
 | REA | only needed when a task requires inspection (`mission submit` compiles an inspection requirement; `mission create --manifest` does not store one) |
 | Hermes CLI | only needed for `hor mission submit` (directive compilation) |

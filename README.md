@@ -1,9 +1,17 @@
 # HOR
 
-**Hermes × Oh My Pi × REA** — a multi-agent orchestration framework.
+**English** | [Bahasa Indonesia](README.id.md)
 
-HOR coordinates three specialised agents on one machine so that a single
-natural-language request reaches the right specialist automatically:
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Requires Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)](pyproject.toml)
+[![Stable release v0.2.0](https://img.shields.io/github/v/release/zyxel-lyn/HOR?label=stable%20release&color=2ea44f)](https://github.com/zyxel-lyn/HOR/releases/tag/v0.2.0)
+
+**Hermes × Oh My Pi × REA**: orchestrate agents, verify artifacts.
+
+**Orchestrate agents. Verify artifacts.** HOR coordinates the agents a mission
+actually needs on one machine, and accepts an artifact only after a deterministic
+check passes. A mission does not always use all three agents, and a directive
+does not succeed automatically:
 
 | Agent | Role |
 |---|---|
@@ -14,6 +22,7 @@ natural-language request reaches the right specialist automatically:
 Status: **v0.2.0 stable**. The mission engine is released; see
 [Known limitations](#known-limitations) for what it does not claim.
 Release notes: [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md).
+Indonesian quick start: [docs/v0.2/quick-start.id.md](docs/v0.2/quick-start.id.md).
 
 The v0.2 mission engine (persistent store, automatic continuation, recovery,
 evidence verification, mission CLI) is documented in
@@ -70,6 +79,9 @@ Routing rules:
 
 - Windows 10/11 (the only tested platform).
 - Python 3.10+ (the `requires-python` minimum; tested on 3.14 on Windows 11).
+- `psutil` (optional): tried first for process identity on every platform; on
+  Windows a PowerShell fallback is used when it is absent. Behaviour on other
+  platforms is not measured.
 - Hermes installed and configured (`HERMES_HOME`).
 - OMP installed with a reachable model gateway (for coding workflows).
 - REA installed with its node runtime and `rea.mjs` entrypoint (for artifact

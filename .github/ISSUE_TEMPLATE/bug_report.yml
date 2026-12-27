@@ -1,0 +1,73 @@
+name: Bug report
+description: A command failed or an artifact was rejected wrongly
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        HOR is not production-ready and has known open defects; see
+        docs/v0.2/limitations.md and the Known limitations section of the README.
+        Please read those first so the report is about something new.
+
+        Do NOT include API keys, tokens, passwords, credentials, or personal data
+        in this issue. Replace any local path that contains a user name or a client
+        name with a placeholder.
+  - type: input
+    id: hor_version
+    attributes:
+      label: HOR version
+      description: Output of `python -c "import hor; print(hor.__version__)"` or the git commit you are on.
+      placeholder: "0.2.0 or commit d56cd9d"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, and PowerShell version.
+      placeholder: "Windows 11, Python 3.14.9, PowerShell 5.1"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command you ran
+      description: Paste the exact command, with the model or provider/model you used.
+      render: powershell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Smallest sequence that shows the problem. A synthetic fixture is better than a real project.
+      placeholder: |
+        1. hor doctor --database ...
+        2. hor mission create --manifest ...
+        3. hor mission start --mission-id ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened. Include `--json` output and `mission status --json` where relevant.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: database_state
+    attributes:
+      label: Database state
+      description: Optional. The relevant rows or `mission status --json` output, with private paths replaced.
+      render: json
+    validations:
+      required: false

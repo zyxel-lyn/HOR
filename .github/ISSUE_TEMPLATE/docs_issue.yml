@@ -1,0 +1,49 @@
+name: Documentation issue
+description: Documentation disagrees with the code or is wrong
+title: "docs: "
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The code and the test suite win over the documentation. If a document says
+        something the code does not do, that document is a bug and this is the right
+        place to report it. Link, do not paste: an issue can point at a file and a
+        line in the repository.
+
+        Do NOT include API keys, tokens, passwords, credentials, or personal data.
+  - type: input
+    id: hor_version
+    attributes:
+      label: HOR version or commit
+      placeholder: "0.2.0 or commit d56cd9d"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Windows 11, Python 3.14.9"
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Where
+      description: File path and section or line, and the sentence that is wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the code actually does
+      description: The command you ran and its output, or the code you read.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What the documentation says
+      description: Quote the sentence and say why it disagrees with the above.
+    validations:
+      required: true
