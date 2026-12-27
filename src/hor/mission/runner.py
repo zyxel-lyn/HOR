@@ -1,4 +1,4 @@
-"""Bounded sequential mission runner (HOR v0.2, WP-05A).
+"""Bounded sequential mission runner (Herompea v0.2, WP-05A).
 
 Uses the real persistent store and a worker adapter. No cron: the runner loops
 until the mission is finished or a bound is reached.

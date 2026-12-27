@@ -6,7 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        The code and the test suite win over the documentation. If a document says
+        Applies to any Herompea document, English or Indonesian. The code and the
+        test suite win over the documentation. If a document says
         something the code does not do, that document is a bug and this is the right
         place to report it. Link, do not paste: an issue can point at a file and a
         line in the repository.
@@ -15,8 +16,8 @@ body:
   - type: input
     id: hor_version
     attributes:
-      label: HOR version or commit
-      placeholder: "0.2.0 or commit d56cd9d"
+      label: Herompea version or commit
+      placeholder: "0.2.0 or commit 68f6582"
     validations:
       required: true
   - type: input

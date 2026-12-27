@@ -8,14 +8,15 @@ sebuah provider yang dapat dijangkau.
 ## 1. Pasang
 
 ```powershell
-git clone https://github.com/zyxel-lyn/HOR.git
-cd HOR
+git clone https://github.com/zyxel-lyn/Herompea.git
+cd Herompea
 pip install -e .
 python --version
 ```
 
-Perintah `python -m hor.cli` dipakai di seluruh panduan ini, sehingga tidak bergantung pada apakah
-direktori `Scripts` Python sudah masuk `PATH`.
+Perintah `herompea` dipakai di seluruh panduan ini. Bila direktori `Scripts` Python belum masuk
+`PATH`, bentuk setaranya adalah `python -m hor.cli` dengan argumen yang sama; alias kompatibilitas
+`hor` juga tetap tersedia. Paket import tetap `hor`.
 
 ## 2. Siapkan direktori demo terpisah
 
@@ -52,7 +53,7 @@ $Json = @'
 ## 4. Periksa lingkungan, lalu buat mission
 
 ```powershell
-python -m hor.cli doctor --database $Db --workspace $Ws --json
+herompea doctor --database $Db --workspace $Ws --json
 ```
 
 Di sini database belum ada, jadi `doctor` keluar dengan kode **2** dan mencetak `ok: false`. Itu
@@ -60,7 +61,7 @@ wajar: `doctor` tidak pernah membuat database.
 
 ```powershell
 $Manifest = Join-Path $Demo "tasks.json"
-$Create = python -m hor.cli mission create --name demo --workspace $Ws --manifest $Manifest --database $Db --json | ConvertFrom-Json
+$Create = herompea mission create --name demo --workspace $Ws --manifest $Manifest --database $Db --json | ConvertFrom-Json
 $MissionId = $Create.mission_id
 Write-Host "mission_id = $MissionId"
 $MissionId
@@ -72,9 +73,9 @@ disalin apa adanya.
 ## 5. Lihat status dan isi database
 
 ```powershell
-python -m hor.cli mission status  --mission-id $MissionId --database $Db --json
-python -m hor.cli mission inspect --mission-id $MissionId --database $Db --json
-python -m hor.cli doctor --database $Db --workspace $Ws --json
+herompea mission status  --mission-id $MissionId --database $Db --json
+herompea mission inspect --mission-id $MissionId --database $Db --json
+herompea doctor --database $Db --workspace $Ws --json
 ```
 
 `doctor` kini keluar **0** hanya bila semua pemeriksaan lulus, termasuk discovery OMP. Discovery OMP
@@ -84,7 +85,7 @@ eksekusi Hermes maupun REA.
 ## 6. Jalankan engine (butuh OMP dan provider)
 
 ```powershell
-python -m hor.cli mission start --mission-id $MissionId --database $Db `
+herompea mission start --mission-id $MissionId --database $Db `
   --model <provider>/<model> --task-timeout 180 --deadline 420
 ```
 
@@ -103,7 +104,7 @@ demo.
 ## 7. Baca laporannya
 
 ```powershell
-python -m hor.cli mission report --mission-id $MissionId --database $Db --json
+herompea mission report --mission-id $MissionId --database $Db --json
 ```
 
 Laporan ditulis di `workspace/evidence/mission-report-<8 digit id>.json` saat mission selesai dan
@@ -125,3 +126,21 @@ tidak ada file di luar direktori itu.
 Task menjadi `VERIFIED` bila artefak ada di dalam workspace, SHA-256-nya tercatat, dan acceptance
 check lulus. Worker sendiri tidak boleh menjadi verifier. Kegagalan verifikasi membuat task
 `PARTIAL`, bukan `VERIFIED`.
+
+## Ringkasan migrasi package
+
+Proyek ini sebelumnya bernama HOR dengan distribusi Python `hor`; sekarang distribusinya `herompea`.
+Keduanya memasang paket import `hor/` dan launcher `hor` yang sama, jadi tidak dapat hidup
+berdampingan. Bila environment Anda masih berisi `hor` lama, hapus dulu sebelum memasang Herompea:
+
+```powershell
+python -m pip uninstall hor
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+Bila environment sudah berisi keduanya, hapus keduanya lalu pasang ulang dengan
+`python -m pip uninstall hor herompea`. `HOR_*` dan paket import `hor` tidak berubah. Package `hor`
+di PyPI adalah proyek lain dan bukan sumber instalasi. Prosedur lengkap:
+[docs/v0.2/installation.md](installation.md#migrating-from-hor).

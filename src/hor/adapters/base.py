@@ -1,4 +1,4 @@
-"""Worker adapters (HOR v0.2, WP-04A).
+"""Worker adapters (Herompea v0.2, WP-04A).
 
 Each adapter turns a :class:`WorkerRequest` into a real child process, captures
 its identity (pid + creation time), reads its structured output, and classifies

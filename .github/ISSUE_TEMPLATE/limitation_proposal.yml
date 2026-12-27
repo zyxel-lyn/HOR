@@ -14,8 +14,8 @@ body:
   - type: input
     id: hor_version
     attributes:
-      label: HOR version
-      placeholder: "0.2.0 or commit d56cd9d"
+      label: Herompea version
+      placeholder: "0.2.0 or commit 68f6582"
     validations:
       required: true
   - type: input

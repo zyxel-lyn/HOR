@@ -1,4 +1,4 @@
-"""Schema invariant tests against the REAL schema file (HOR v0.2).
+"""Schema invariant tests against the REAL schema file (Herompea v0.2).
 
 Schema-level proof only: SQLite enforces these, which is stronger than Python
 validation but still not runtime proof of the runner.

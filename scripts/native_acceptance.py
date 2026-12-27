@@ -1,7 +1,7 @@
 """Native end-to-end acceptance (WP-10 / HOR-038..040).
 
-ONE master directive enters through the PUBLIC entrypoint (``hor mission
-submit``). Hermes runtime compiles it, dedependensikan task graph dijalankan
+ONE master directive enters through the PUBLIC entrypoint (``herompea mission
+submit``; the legacy ``hor`` command is an alias). Hermes runtime compiles it, dedependensikan task graph dijalankan
 oleh OMP nyata, dan task yang mewajibkan REA diperiksa lewat MCP stdio nyata di
 dalam lifecycle mission.
 

@@ -1,4 +1,4 @@
-"""Master directive compiler (HOR v0.2, WP-10).
+"""Master directive compiler (Herompea v0.2, WP-10).
 
 Turns ONE master directive into a declarative mission package:
 

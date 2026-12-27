@@ -7,8 +7,8 @@ mission again. Recovery runs automatically at the start of `start`/`resume`; it
 is not a separate command.
 
 ```bash
-hor mission inspect --mission-id <id> --database <db>   # see the verdicts first
-hor mission resume  --mission-id <id> --database <db> --max-tasks 5
+herompea mission inspect --mission-id <id> --database <db>   # see the verdicts first
+herompea mission resume  --mission-id <id> --database <db> --max-tasks 5
 ```
 
 ## What recovery decides
@@ -16,7 +16,7 @@ hor mission resume  --mission-id <id> --database <db> --max-tasks 5
 It reconstructs what is actually known about each in-flight run from durable
 evidence, never from lease age or a bare PID.
 
-| Verdict | Meaning | What HOR does |
+| Verdict | Meaning | What Herompea does |
 |---|---|---|
 | `REARM_SAFE` | claimed, never dispatched | closes the run as ABORTED, restores the attempt, task back to READY |
 | `BLOCKED` | dispatch marker exists but identity is unknown | stops; a worker may exist |

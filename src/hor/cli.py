@@ -1,4 +1,4 @@
-"""The ``hor`` command line (WP-08).
+"""The ``herompea`` command line (WP-08); ``hor`` stays as a compatibility alias.
 
 Operates the real engine and the real persistent store: nothing is simulated.
 Every command takes an explicit mission id, workspace and database, supports
@@ -312,7 +312,7 @@ def cmd_resume(args) -> int:
 
 
 def cmd_submit(args) -> int:
-    """hor mission submit: ONE master directive -> a validated mission.
+    """herompea mission submit: ONE master directive -> a validated mission.
 
     Hermes runtime compiles the directive (native orchestration); the
     deterministic compiler validates types, graph, containment and requirement
@@ -586,8 +586,25 @@ def cmd_doctor(args) -> int:
 
 
 # ----------------------------------------------------------------------- parser
+CONSOLE_NAMES = ("herompea", "hor")
+
+
+def prog_name(default: str = "herompea") -> str:
+    """Show the name the command was invoked with.
+
+    ``herompea`` is the primary console script and ``hor`` is kept as a
+    compatibility alias; both map to ``hor.cli:main``. Reading argv[0] keeps
+    the help text honest for either entry point, and falls back to the new name
+    for ``python -m hor.cli`` and direct calls.
+    """
+    name = os.path.basename(sys.argv[0] or "").lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name if name in CONSOLE_NAMES else default
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hor", description="HOR mission CLI")
+    p = argparse.ArgumentParser(prog=prog_name(), description="Herompea mission CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(sp, need_mission: bool = True) -> None:
@@ -653,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "mission" and not hasattr(args, "func"):
-        print("gunakan: hor mission {create,start,status,pause,resume,stop,report,inspect}",
+        print(f"gunakan: {prog_name()} mission {{create,start,status,pause,resume,stop,report,inspect}}",
               file=sys.stderr)
         return EXIT_USAGE
     try:

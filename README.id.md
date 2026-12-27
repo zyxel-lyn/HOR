@@ -1,17 +1,19 @@
-# HOR
+# Herompea
 
 **English** | **Bahasa Indonesia**
 
 [![Lisensi: Apache-2.0](https://img.shields.io/badge/lisensi-Apache--2.0-blue)](LICENSE)
 [![Butuh Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)](pyproject.toml)
-[![Rilis stabil v0.2.0](https://img.shields.io/github/v/release/zyxel-lyn/HOR?label=rilis%20stabil&color=2ea44f)](https://github.com/zyxel-lyn/HOR/releases/tag/v0.2.0)
+[![Rilis stabil v0.2.0](https://img.shields.io/github/v/release/zyxel-lyn/Herompea?label=rilis%20stabil&color=2ea44f)](https://github.com/zyxel-lyn/Herompea/releases/tag/v0.2.0)
+
+**Verification-First AI Agent Orchestration Engine**
 
 **Hermes × Oh My Pi × REA**: orkestrasi agent dengan verifikasi artefak.
 
 > **Orchestrate agents. Verify artifacts.**
 > Atur agent-nya, buktikan artefaknya.
 
-HOR menjalankan satu direktif tertulis sebagai rangkaian task di satu mesin, lalu hanya menerima
+Herompea (sebelumnya HOR) menjalankan satu direktif tertulis sebagai rangkaian task di satu mesin, lalu hanya menerima
 sebuah artefak setelah pemeriksaan deterministik lulus. Setiap misi memakai agent yang benar-benar
 dibutuhkan; sebuah misi tidak selalu memakai ketiga agent, dan sebuah direktif tidak otomatis berhasil.
 
@@ -24,12 +26,12 @@ dibutuhkan; sebuah misi tidak selalu memakai ketiga agent, dan sebuah direktif t
 Status: **v0.2.0 stable** (rilis engine). Dokumentasi di `main` bisa lebih baru daripada rilis.
 Hal yang tidak diklaim ada di [Keterbatasan yang perlu diketahui](#keterbatasan-yang-perlu-diketahui).
 
-## Kenapa HOR ada
+## Kenapa Herompea ada
 
 Mendelegasikan pekerjaan ke agen coding itu mudah; memercayai hasilnya tidak. Tiga masalah yang
-ditangani HOR:
+ditangani Herompea:
 
-| Masalah | Yang HOR lakukan |
+| Masalah | Yang Herompea lakukan |
 |---|---|
 | Agen mengaku selesai, padahal artefaknya tidak ada atau bukan yang diminta | Task baru `VERIFIED` setelah artefak ada di workspace, SHA-256 tercatat, dan acceptance check lulus |
 | Proses mati di tengah jalan, dan menjalankan ulang bisa menduplikasi kerja | Outcome yang tidak diketahui menjadi `BLOCKED` dan butuh keputusan owner, tidak pernah retry otomatis |
@@ -39,10 +41,10 @@ ditangani HOR:
 
 | Komponen | Peran nyata |
 |---|---|
-| Hermes | Orkestrator; memilah direktif menjadi task graph lewat `hor mission submit` |
-| OMP | Worker coding; `hor mission start` menjalankan satu proses OMP per task yang siap |
+| Hermes | Orkestrator; memilah direktif menjadi task graph lewat `herompea mission submit` |
+| OMP | Worker coding; `herompea mission start` menjalankan satu proses OMP per task yang siap |
 | REA | Inspeksi artefak (`inspect_artifact`) lewat MCP stdio bila task meminta `inspection_required` |
-| HOR Engine | Store SQLite (missions, tasks, runs, leases, fencing tokens, evidence, verifications), transisi ber-guard, satu bounded invocation, reconciliation, laporan dan receipt |
+| Herompea Engine | Store SQLite (missions, tasks, runs, leases, fencing tokens, evidence, verifications), transisi ber-guard, satu bounded invocation, reconciliation, laporan dan receipt |
 
 ## Prasyarat
 
@@ -50,19 +52,45 @@ ditangani HOR:
 |---|---|
 | Python 3.10+ | minimum dari `requires-python` di `pyproject.toml`; runtime baru diuji di 3.14 (Windows 11) |
 | `psutil` | opsional. Dipakai lebih dulu untuk membaca identitas proses di semua platform; di Windows ada fallback PowerShell bila `psutil` tidak tersedia. Perilaku di luar Windows belum diukur |
-| OMP | hanya untuk menjalankan task (`hor mission start`) |
+| OMP | hanya untuk menjalankan task (`herompea mission start`) |
 | REA | hanya bila task butuh inspeksi (`mission submit`) |
-| Hermes CLI | hanya untuk `hor mission submit` |
+| Hermes CLI | hanya untuk `herompea mission submit` |
 
 ## Pasang
 
 ```powershell
-git clone https://github.com/zyxel-lyn/HOR.git
-cd HOR
+git clone https://github.com/zyxel-lyn/Herompea.git
+cd Herompea
 pip install -e .
 ```
 
-Perintah ini memasang perintah `hor` (`hor.cli:main`).
+Perintah ini memasang perintah utama `herompea` dan tetap menyediakan `hor` sebagai alias kompatibilitas; keduanya menunjuk ke `hor.cli:main`.
+
+Catatan: `herompea` di panduan ini ditulis tanpa direktori `Scripts` Python. Bila `Scripts` belum masuk
+`PATH`, gunakan `python -m hor.cli` sebagai bentuk setara untuk perintah yang sama.
+
+### Migrasi dari HOR
+
+Herompea adalah nama baru proyek yang sebelumnya bernama HOR. Distribusi lama bernama `hor`,
+distribusi baru `herompea`. Keduanya memasang paket import `hor/` yang sama dan launcher `hor` yang
+sama, sehingga **tidak dapat hidup berdampingan** di satu environment: yang dipasang terakhir menimpa
+file bersama.
+
+Prosedur aman: hapus distribusi lama lebih dulu, lalu pasang Herompea dari checkout.
+
+```powershell
+python -m pip uninstall hor
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+Bila environment sudah berisi keduanya, hapus keduanya lalu pasang ulang:
+`python -m pip uninstall hor herompea`, kemudian `python -m pip install -e .`.
+
+Yang tidak berubah: paket import tetap `hor`, variabel environment tetap `HOR_*`, dan skema database
+tetap versi 0.2.0. Package `hor` di PyPI adalah proyek lain dan tidak boleh dipakai sebagai sumber
+instalasi Herompea. Prosedur lengkap: [docs/v0.2/installation.md](docs/v0.2/installation.md#migrating-from-hor).
 
 ## Quick start
 
@@ -78,7 +106,7 @@ $Db    = Join-Path $Demo "mission.db"
 $Repo  = (Get-Location).Path
 
 # 2. Periksa lingkungan. doctor TIDAK membuat database.
-python -m hor.cli doctor --database $Db --workspace $Ws --json
+herompea doctor --database $Db --workspace $Ws --json
 #    Exit 2 wajar di sini: database belum ada.
 
 # 3. Tulis manifest dua task, lalu buat mission
@@ -94,24 +122,24 @@ $Json = @'
 # dan parser manifest menolak BOM UTF-8.
 [System.IO.File]::WriteAllText((Join-Path $Demo "tasks.json"), $Json, (New-Object System.Text.UTF8Encoding($false)))
 
-$Create = python -m hor.cli mission create --name demo --workspace $Ws `
+$Create = herompea mission create --name demo --workspace $Ws `
             --manifest (Join-Path $Demo "tasks.json") --database $Db --json | ConvertFrom-Json
 $MissionId = $Create.mission_id
 Write-Host "mission_id = $MissionId"
 
 # 4. Lihat status dan isi database
-python -m hor.cli mission status --mission-id $MissionId --database $Db --json
-python -m hor.cli mission inspect --mission-id $MissionId --database $Db --json
+herompea mission status --mission-id $MissionId --database $Db --json
+herompea mission inspect --mission-id $MissionId --database $Db --json
 
 # 5. doctor lagi: sekarang database ada, exit 0 hanya bila semua check lulus
-python -m hor.cli doctor --database $Db --workspace $Ws --json
+herompea doctor --database $Db --workspace $Ws --json
 
 # 6. Jalankan engine (butuh OMP dan provider). Satu pemanggilan berbatas, bukan daemon.
-python -m hor.cli mission start --mission-id $MissionId --database $Db `
+herompea mission start --mission-id $MissionId --database $Db `
   --model <provider>/<model> --task-timeout 180 --deadline 420
 
 # 7. Baca laporan setelah start
-python -m hor.cli mission report --mission-id $MissionId --database $Db --json
+herompea mission report --mission-id $MissionId --database $Db --json
 
 # 8. Bersihkan: hanya direktori demo yang dibuat skrip ini
 Remove-Item -Recurse -Force $Demo
@@ -175,7 +203,7 @@ siklus, atau `instruction` kosong ditolak sebelum ada yang ditulis.
 - Test suite terakhir: 430 tes, 428 lulus, 1 gagal, 1 skip (kegagalan itu bergantung pada
   konfigurasi model default Hermes).
 - Python 3.10 belum diuji secara runtime; Linux/macOS belum tervalidasi.
-- `hor doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.
+- `herompea doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.
 - Badge Python menunjukkan persyaratan versi paket, bukan kompatibilitas runtime yang telah teruji.
 
 Daftar lengkap: [docs/v0.2/limitations.md](docs/v0.2/limitations.md).

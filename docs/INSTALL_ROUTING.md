@@ -1,9 +1,9 @@
 # Installing Persistent Agent Routing
 
-HOR's routing becomes permanent by installing one Hermes skill and listing it
+Herompea's routing becomes permanent by installing one Hermes skill and listing it
 in `skills.auto_load`. Hermes renders every auto-loaded skill into the system
 prompt at session start, so the rules apply to every new session, including
-after a restart, without the user repeating any HOR instruction.
+after a restart, without the user repeating any Herompea instruction.
 
 ## 1. Install the skill
 
@@ -39,7 +39,10 @@ hermes prompt-size
 ```
 
 The loaded skills are listed in the session's skills block. The routing rules
-should appear without you pasting any HOR prompt.
+should appear without you pasting any prompt.
+
+The skill folder name `hor-agent-routing` is kept from before the rename so the
+`auto_load` entry and every existing install keep working.
 
 ## 4. Uninstall
 

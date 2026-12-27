@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Project identity renamed from HOR to Herompea. The public name, repository
+  URL, Python distribution name and primary console script are now `herompea`.
+- `pyproject.toml`: `name = "herompea"`, Homepage/Repository/Issues/Changelog
+  point to `https://github.com/zyxel-lyn/Herompea`.
+- CLI help text uses the invoked command name (`herompea` by default).
+
+### Kept for compatibility
+- `hor` console script stays as an alias of `hor.cli:main`.
+- Python import path `hor`, environment variables `HOR_*`, the SQLite schema,
+  mission lifecycle, agent adapters and verification gate are unchanged.
+- Entries for 0.2.0 and earlier keep the historical HOR name.
+
 All notable changes to HOR are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).

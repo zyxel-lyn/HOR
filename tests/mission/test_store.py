@@ -1,4 +1,4 @@
-"""Persistent mission store tests (HOR v0.2, WP-03).
+"""Persistent mission store tests (Herompea v0.2, WP-03).
 
 Covers the mandated cases: concurrent claims (threads and processes),
 dependency/mission gates, stale fencing, stale worker mutations, cross-entity

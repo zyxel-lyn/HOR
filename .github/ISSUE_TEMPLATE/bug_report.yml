@@ -6,9 +6,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        HOR is not production-ready and has known open defects; see
+        Herompea is not production-ready and has known open defects; see
         docs/v0.2/limitations.md and the Known limitations section of the README.
-        Please read those first so the report is about something new.
+        Please read those first so the report is about something new. Herompea was
+        previously named HOR; the Python package is still `hor`.
 
         Do NOT include API keys, tokens, passwords, credentials, or personal data
         in this issue. Replace any local path that contains a user name or a client
@@ -16,9 +17,9 @@ body:
   - type: input
     id: hor_version
     attributes:
-      label: HOR version
+      label: Herompea version
       description: Output of `python -c "import hor; print(hor.__version__)"` or the git commit you are on.
-      placeholder: "0.2.0 or commit d56cd9d"
+      placeholder: "0.2.0 or commit 68f6582"
     validations:
       required: true
   - type: input
@@ -43,9 +44,9 @@ body:
       label: Steps to reproduce
       description: Smallest sequence that shows the problem. A synthetic fixture is better than a real project.
       placeholder: |
-        1. hor doctor --database ...
-        2. hor mission create --manifest ...
-        3. hor mission start --mission-id ...
+        1. herompea doctor --database ...
+        2. herompea mission create --manifest ...
+        3. herompea mission start --mission-id ...
     validations:
       required: true
   - type: textarea

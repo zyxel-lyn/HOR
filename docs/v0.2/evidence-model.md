@@ -49,7 +49,7 @@ A mission declares its policy explicitly in the manifest:
 
 REA inspects the mission directory (it rejects single `.txt` files). The
 inspection result carries `evidence_id`, the subject identity digest, the
-operation and the coverage. HOR stores all of it in `evidence.note` and uses
+operation and the coverage. Herompea stores all of it in `evidence.note` and uses
 the digest as the evidence hash.
 
 An `evidence_id` alone is not proof that acceptance criteria are met: the

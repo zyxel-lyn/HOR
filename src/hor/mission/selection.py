@@ -1,4 +1,4 @@
-"""Dependency-aware sequential task selection (HOR v0.2).
+"""Dependency-aware sequential task selection (Herompea v0.2).
 
 A task is selectable only when every dependency is VERIFIED and no live lease
 holds it. NOT_APPLICABLE does NOT satisfy a dependency unless the dependent's

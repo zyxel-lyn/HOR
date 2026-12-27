@@ -1,7 +1,7 @@
 # Native Runtime Contract
 
-What HOR v0.2 can actually rely on, per agent. Anything not listed is **not**
-supported, and HOR must not pretend otherwise.
+What Herompea v0.2 can actually rely on, per agent. Anything not listed is **not**
+supported, and Herompea must not pretend otherwise.
 
 ## Hermes
 
@@ -13,7 +13,7 @@ supported, and HOR must not pretend otherwise.
 | Interactive sessions, gateway, MCP, cron | NOT USED by the engine | out of scope here |
 
 Notes: `--provider nine-router` is rejected as an unknown provider; the active
-provider comes from configuration (`hermes model` shows it). HOR therefore
+provider comes from configuration (`hermes model` shows it). Herompea therefore
 passes only `-m` and never invents a provider name.
 
 ## OMP
@@ -24,7 +24,7 @@ passes only `-m` and never invents a provider name.
 | Structured JSON stream | SUPPORTED | `message_end` / `agent_end` events, last assistant message is the answer |
 | Explicit provider/model | REQUIRED | no silent fallback |
 | Session reuse on retry | AVOIDED | `--no-session` from attempt 2 |
-| stdout redirected to a FILE handle | **UNSUPPORTED on this install** | exits with STATUS_STACK_BUFFER_OVERRUN `0xC0000409`; a PIPE works, so HOR captures through a pipe and writes the bytes itself |
+| stdout redirected to a FILE handle | **UNSUPPORTED on this install** | exits with STATUS_STACK_BUFFER_OVERRUN `0xC0000409`; a PIPE works, so Herompea captures through a pipe and writes the bytes itself |
 
 ## REA
 
