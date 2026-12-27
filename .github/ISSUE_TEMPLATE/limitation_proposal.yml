@@ -1,0 +1,55 @@
+name: Limitation proposal
+description: A documented limitation should be lifted or changed
+title: "limitation: "
+labels: ["limitation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this to propose lifting an item listed in docs/v0.2/limitations.md or
+        in the Known limitations section of the README. A failing test that
+        demonstrates the desired behaviour is the most useful form of proposal.
+
+        Do NOT include API keys, tokens, passwords, credentials, or personal data.
+  - type: input
+    id: hor_version
+    attributes:
+      label: Herompea version
+      placeholder: "0.2.0 or commit 68f6582"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Windows 11, Python 3.14.9"
+    validations:
+      required: true
+  - type: textarea
+    id: limitation
+    attributes:
+      label: Which limitation
+      description: Quote the item from docs/v0.2/limitations.md or the README, and say where it is stated.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should change
+      description: The behaviour you want instead, and how a test could prove it.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence or failing test
+      description: Optional. A test, a command transcript, or a reference. A reproducer beats a description.
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: What this blocks for you, or what it would let you do.
+    validations:
+      required: false

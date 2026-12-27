@@ -1,13 +1,20 @@
 # Herompea
 
+**English** | [Bahasa Indonesia](README.id.md)
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Requires Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)](pyproject.toml)
+[![Stable release v0.2.0](https://img.shields.io/github/v/release/zyxel-lyn/Herompea?label=stable%20release&color=2ea44f)](https://github.com/zyxel-lyn/Herompea/releases/tag/v0.2.0)
+
 **Verification-First AI Agent Orchestration Engine**
 
 Local, evidence-driven AI agent orchestration with structured execution,
 artifact inspection, and verifiable outcomes.
 
-Herompea (formerly HOR) coordinates three specialised agents on one machine so
-that a single natural-language request reaches the right specialist
-automatically:
+**Orchestrate agents. Verify artifacts.** Herompea (formerly HOR) coordinates the
+agents a mission actually needs on one machine, and accepts an artifact only
+after a deterministic check passes. A mission does not always use all three
+agents, and a directive does not succeed automatically:
 
 > `hor` is kept as a compatibility alias for the primary `herompea` command.
 
@@ -20,6 +27,7 @@ automatically:
 Status: **v0.2.0 stable**. The mission engine is released; see
 [Known limitations](#known-limitations) for what it does not claim.
 Release notes: [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md).
+Indonesian quick start: [docs/v0.2/quick-start.id.md](docs/v0.2/quick-start.id.md).
 
 The v0.2 mission engine (persistent store, automatic continuation, recovery,
 evidence verification, mission CLI) is documented in
@@ -76,6 +84,9 @@ Routing rules:
 
 - Windows 10/11 (the only tested platform).
 - Python 3.10+ (the `requires-python` minimum; tested on 3.14 on Windows 11).
+- `psutil` (optional): tried first for process identity on every platform; on
+  Windows a PowerShell fallback is used when it is absent. Behaviour on other
+  platforms is not measured.
 - Hermes installed and configured (`HERMES_HOME`).
 - OMP installed with a reachable model gateway (for coding workflows).
 - REA installed with its node runtime and `rea.mjs` entrypoint (for artifact
