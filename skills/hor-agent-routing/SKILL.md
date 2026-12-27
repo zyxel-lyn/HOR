@@ -2,7 +2,7 @@
 name: hor-agent-routing
 description: "Use for coding or artifact analysis: route to OMP or REA."
 version: 1.0.0
-author: HOR project
+author: Herompea project (formerly HOR project)
 license: MIT
 metadata:
   hermes:
@@ -10,9 +10,10 @@ metadata:
     related_skills: [hermes-omp-delegation]
 ---
 
-# HOR Agent Routing
+# Herompea Agent Routing
 
-HOR = Hermes (orchestrator) + OMP (coding) + REA (reverse engineering).
+Herompea (formerly HOR) = Hermes (orchestrator) + OMP (coding) + REA (reverse engineering).
+The skill folder and skill name `hor-agent-routing` are kept for compatibility.
 Skill ini dimuat otomatis di SETIAP sesi lewat `skills.auto_load`, sehingga
 routing berlaku permanen tanpa diulang pengguna.
 

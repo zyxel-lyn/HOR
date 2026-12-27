@@ -3,7 +3,7 @@
 Uses OMP's supported programmatic interface: ``omp -p <prompt> --mode json
 --cwd <dir> --model <provider>/<id>``. The JSON stream is parsed for
 ``agent_end`` and the last assistant ``stopReason``; the raw stream is written
-to disk by HOR so nothing is lost or invented.
+to disk by Herompea so nothing is lost or invented.
 
 Platform fact (measured, not assumed): on this Windows install OMP exits with
 STATUS_STACK_BUFFER_OVERRUN (0xC0000409) when stdout is redirected straight to a

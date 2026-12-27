@@ -1,1 +1,1 @@
-"""Worker adapters for HOR."""
+"""Worker adapters for Herompea."""

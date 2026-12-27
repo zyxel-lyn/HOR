@@ -1,4 +1,4 @@
-"""Persistent mission store on SQLite (HOR v0.2, WP-03).
+"""Persistent mission store on SQLite (Herompea v0.2, WP-03).
 
 Every state change runs inside a single transaction. Where the database can
 enforce an invariant (fencing, identity, verification, adjudication, foreign

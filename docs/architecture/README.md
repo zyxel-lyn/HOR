@@ -1,4 +1,4 @@
-# HOR v0.2 Mission Engine: WP-02 Design Package
+# Herompea v0.2 Mission Engine: WP-02 Design Package
 
 WP-02 is a **design** milestone: no runtime engine is shipped in it. This index
 lists every artifact and the proof behind each claim.

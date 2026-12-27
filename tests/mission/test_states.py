@@ -1,4 +1,4 @@
-"""State machine, guard and completion tests (HOR v0.2 WP-02R)."""
+"""State machine, guard and completion tests (Herompea v0.2 WP-02R)."""
 import itertools
 import sys
 import unittest

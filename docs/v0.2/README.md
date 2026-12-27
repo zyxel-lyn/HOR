@@ -1,4 +1,4 @@
-# HOR v0.2 Documentation
+# Herompea v0.2 Documentation
 
 | Document | Contents |
 |---|---|

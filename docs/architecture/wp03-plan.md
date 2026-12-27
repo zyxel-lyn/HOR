@@ -11,7 +11,7 @@ Sequential only; parallel execution stays deferred.
 | M2 | Worker adapters | `src/hor/mission/adapters/{omp,rea,hermes}.py` | fake adapter + one real OMP smoke in an isolated fixture |
 | M3 | Runner loop | `src/hor/mission/runner.py` | A→B→C→report on a real workspace, bounded |
 | M4 | Recovery | `src/hor/mission/recovery.py` | 14 windows simulated by killing the runner at each point |
-| M5 | CLI | `src/hor/mission/cli.py` (`hor mission start/status/pause/resume/stop`) | pause/resume/stop honoured |
+| M5 | CLI | `src/hor/mission/cli.py` (`herompea mission start/status/pause/resume/stop`) | pause/resume/stop honoured |
 | M6 | Watchdog | cron job (fallback only) | never starts work while a runner lease is live |
 | M7 | Docs | update README, CHANGELOG | documented behaviour matches tests |
 
@@ -63,9 +63,9 @@ effect.
 ## M5 details (CLI)
 
 ```
-hor mission start --name <n> --workspace <path> --queue <file> [--deadline 1500] [--max-tasks 5]
-hor mission status <mission_id>
-hor mission pause|resume|stop <mission_id>
+herompea mission start --name <n> --workspace <path> --queue <file> [--deadline 1500] [--max-tasks 5]
+herompea mission status <mission_id>
+herompea mission pause|resume|stop <mission_id>
 ```
 
 ## Risks

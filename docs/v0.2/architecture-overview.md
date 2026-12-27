@@ -1,6 +1,6 @@
-# HOR v0.2: Architecture Overview
+# Herompea v0.2: Architecture Overview
 
-HOR is a mission execution engine. A mission is a durable plan in SQLite, and
+Herompea is a mission execution engine. A mission is a durable plan in SQLite, and
 the engine advances it task by task without needing another trigger from the
 owner.
 
@@ -8,7 +8,7 @@ owner.
 
 ```
 hor/
-  cli.py                 the `hor` command line (operator interface)
+  cli.py                 the `herompea` command line (alias `hor`)
   routing.py             which agent does what
   config.py              configuration loading
   adapters/              runtime contracts (base, omp, hermes, rea)
@@ -26,7 +26,7 @@ hor/
 
 ## What each agent actually does
 
-| Agent | Role in HOR v0.2 | Proven interface |
+| Agent | Role in Herompea v0.2 | Proven interface |
 |---|---|---|
 | **Hermes** | Orchestrator and adjudicator: receives the master directive, compiles it into a manifest and graph, reviews evidence | `hermes -z <prompt>` (non-interactive) |
 | **OMP** | Implementation worker: edits files in an isolated workspace and returns a structured result | `omp -p <task> --mode json --cwd <dir> --model <provider>/<id>` |

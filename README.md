@@ -1,9 +1,15 @@
-# HOR
+# Herompea
 
-**Hermes × Oh My Pi × REA** — a multi-agent orchestration framework.
+**Verification-First AI Agent Orchestration Engine**
 
-HOR coordinates three specialised agents on one machine so that a single
-natural-language request reaches the right specialist automatically:
+Local, evidence-driven AI agent orchestration with structured execution,
+artifact inspection, and verifiable outcomes.
+
+Herompea (formerly HOR) coordinates three specialised agents on one machine so
+that a single natural-language request reaches the right specialist
+automatically:
+
+> `hor` is kept as a compatibility alias for the primary `herompea` command.
 
 | Agent | Role |
 |---|---|
@@ -41,7 +47,7 @@ flowchart TD
     H -->|verified report| U
     O -.->|optional MCP| R
 
-    subgraph HOR
+    subgraph Herompea
         H
         O
         R
@@ -78,10 +84,15 @@ Routing rules:
 ## Installation
 
 ```powershell
-git clone https://github.com/zyxel-lyn/HOR.git
-cd HOR
+git clone https://github.com/zyxel-lyn/Herompea.git
+cd Herompea
 pip install -e .
 ```
+
+This installs two console scripts from the same `hor.cli:main` entry point: the
+primary `herompea` command and the compatibility alias `hor`. The Python import
+path is still `hor`, so `from hor import load_config` and `python -m hor.cli`
+keep working.
 
 Optional development dependencies:
 
@@ -90,15 +101,15 @@ pip install -e ".[dev]"
 ```
 
 Hermes, OMP and REA are **external dependencies**: install them from their own
-distributions. HOR does not vendor them.
+distributions. Herompea does not vendor them.
 
 ## Configuration
 
 All settings come from environment variables (see `config/hor.example.env`).
 Paths must be absolute; relative values are rejected with `ConfigError`.
 
-HOR does **not** read `.env` by itself. `load_config()` reads `os.environ` only,
-so the variables must be exported into the shell session before you run HOR.
+Herompea does **not** read `.env` by itself. `load_config()` reads `os.environ` only,
+so the variables must be exported into the shell session before you run Herompea.
 Copying the example file and loading it by hand works:
 
 ```powershell
@@ -113,7 +124,7 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#\s][^=]*=' } | ForEach-Objec
 That snippet was run on Windows 11 with PowerShell 5.1, with the paths already
 edited to that machine: after it, `HOR_WORKSPACE` is set and `load_config()`
 returns without error. With only `HOR_WORKSPACE` set, `cfg.warnings` lists the
-missing OMP and REA configuration; HOR still loads.
+missing OMP and REA configuration; Herompea still loads.
 
 The run applies **after the paths in the copied file have been edited to match
 your system**. Loading successfully only means the variables are set and the
@@ -123,13 +134,13 @@ directories, executables or model files exist, with one exception: a
 `C:/Users/<user>/AppData/Local/hermes` taken straight from
 `config/hor.example.env` loads without error while the directory does not exist.
 A successful load is therefore not evidence that Hermes, OMP or REA are
-installed or usable. `hor doctor` answers part of that question only: it checks
+installed or usable. `herompea doctor` answers part of that question only: it checks
 the database path, whether the database file exists, and, when `--workspace` is
 given, that the directory exists and is writable. It accepts a configured
 `HOR_OMP_CLI` without testing that the file exists. It checks neither Hermes nor
 REA.
 
-Running HOR without installing the package: the package has no `__main__` module,
+Running Herompea without installing the package: the package has no `__main__` module,
 so `python -m hor` fails. Use the module entry point from the repository root
 with `$env:PYTHONPATH = "src"`:
 
@@ -146,6 +157,9 @@ python -m hor.cli --help
 | `HOR_OMP_CLI` / `HOR_OMP_MODELS` | for OMP | OMP executable and model catalog |
 | `HOR_REA_DIR` / `HOR_REA_NODE` / `HOR_REA_ENTRY` | for REA | REA installation, node runtime, MCP entrypoint |
 | `HOR_PROVIDER` / `HOR_MODEL` | no | Routing defaults (`hrt`, `hrt/deepseek-v4.1-flash-1214`) |
+
+The `HOR_*` prefix is unchanged by the rebranding: every variable name and the
+`config/hor.example.env` file keep working as before.
 
 ## Quick start
 
@@ -202,11 +216,11 @@ recovered later.
 
 How a mission runs:
 
-1. **Planning (Hermes).** `hor mission submit` compiles one master directive
+1. **Planning (Hermes).** `herompea mission submit` compiles one master directive
    into a validated task graph through the Hermes runtime. A graph with a
    duplicate id, an unknown dependency, a cycle or an empty instruction is
    refused before anything is written.
-2. **Execution (OMP).** `hor mission start` dispatches ready tasks to OMP as
+2. **Execution (OMP).** `herompea mission start` dispatches ready tasks to OMP as
    separate worker processes. Each task runs only after its dependencies are
    VERIFIED, so continuation needs no extra trigger.
 3. **Inspection (REA), where configured.** A task marked `inspection_required`
@@ -219,20 +233,20 @@ How a mission runs:
    content is compared literally; the semantic policy needs a reviewer and
    otherwise leaves the task waiting for adjudication.
 5. **Owner-controlled recovery.** An orphaned or blocked run is resolved by the
-   owner with `hor mission resolve` using explicit task and run ids. HOR does
+   owner with `herompea mission resolve` using explicit task and run ids. Herompea does
    not retry an unknown outcome blindly.
 
 CLI surface (from `hor.cli.build_parser()`):
 
 | Command | Purpose |
 |---|---|
-| `hor mission create` | create a mission, optionally from a task manifest |
-| `hor mission submit` | compile a directive into tasks (Hermes runtime) |
-| `hor mission start` / `resume` | run the engine; one runner per mission |
-| `hor mission status` / `inspect` / `report` | observe tasks, runs, evidence, report |
-| `hor mission pause` / `stop` | lifecycle control (pause stops new dispatch) |
-| `hor mission resolve` | owner decision on a blocked or orphaned run |
-| `hor doctor` | check the database path, parent directory and file (opening it if present), optional workspace access, and OMP launcher discovery |
+| `herompea mission create` | create a mission, optionally from a task manifest |
+| `herompea mission submit` | compile a directive into tasks (Hermes runtime) |
+| `herompea mission start` / `resume` | run the engine; one runner per mission |
+| `herompea mission status` / `inspect` / `report` | observe tasks, runs, evidence, report |
+| `herompea mission pause` / `stop` | lifecycle control (pause stops new dispatch) |
+| `herompea mission resolve` | owner decision on a blocked or orphaned run |
+| `herompea doctor` | check the database path, parent directory and file (opening it if present), optional workspace access, and OMP launcher discovery |
 
 Every command takes `--database <abs path>` and (except `create`/`submit`/`doctor`)
 `--mission-id <id>`. `--json` is available everywhere. Exit codes: 0 success,
@@ -242,7 +256,7 @@ mission ends in a status other than COMPLETED, BOUNDED or PAUSED). See
 [docs/v0.2/cli-guide.md](docs/v0.2/cli-guide.md) for examples and the manifest
 format.
 
-`hor doctor` was run on a fresh workspace: with no database yet it exits 2 and
+`herompea doctor` was run on a fresh workspace: with no database yet it exits 2 and
 prints the missing checks; after `mission create` it exits 0 with
 `database dapat dibuka: 1 mission, schema 3`. `doctor` creates nothing.
 
@@ -285,7 +299,7 @@ The single failure is
 It calls `hermes -z` without an explicit model, so it depends on the machine's
 default Hermes model configuration; it fails when that default points at an
 unavailable model. The same path passes through the CLI with an explicit model
-(`hor mission submit`). The test was not disabled or skipped.
+(`herompea mission submit`). The test was not disabled or skipped.
 
 `python -m unittest tests.test_routing` runs 10 tests and passes; that is the
 routing subset only, not the whole suite. See
@@ -321,7 +335,7 @@ Hermes x OMP x REA runtime acceptance record and its limitations.
 
 ## Third-party acknowledgments
 
-HOR integrates, but does not redistribute, the following projects:
+Herompea integrates, but does not redistribute, the following projects:
 
 - **Hermes** (Nous Research) — orchestrator runtime.
 - **Oh My Pi (OMP)** — coding agent CLI.
@@ -333,7 +347,7 @@ this repository.
 
 ## License
 
-Original HOR code is licensed under the **Apache License, Version 2.0**
+Original Herompea code (formerly HOR) is licensed under the **Apache License, Version 2.0**
 (see `LICENSE`). You may not use this project except in compliance with the
 License.
 
@@ -346,4 +360,4 @@ own licenses:
 | Oh My Pi (OMP) | coding agent CLI | no, installed separately |
 | REA (`rea-agents`) | reverse-engineering MCP server | no, installed separately |
 
-HOR claims no ownership over third-party code. See `NOTICE` for attribution.
+Herompea claims no ownership over third-party code. See `NOTICE` for attribution.

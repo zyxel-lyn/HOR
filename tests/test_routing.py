@@ -1,4 +1,4 @@
-"""Tests for HOR routing and configuration."""
+"""Tests for Herompea routing and configuration."""
 import os
 import sys
 import tempfile

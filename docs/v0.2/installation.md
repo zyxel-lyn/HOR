@@ -6,24 +6,25 @@
 |---|---|
 | Python 3.10+ | minimum from `requires-python` in `pyproject.toml`; tested on 3.14 |
 | `psutil` | optional; used for process identity on non-Windows |
-| OMP | only needed to execute tasks (`hor mission start`) |
+| OMP | only needed to execute tasks (`herompea mission start`) |
 | REA | only needed when a task requires inspection (`mission submit` compiles an inspection requirement; `mission create --manifest` does not store one) |
-| Hermes CLI | only needed for `hor mission submit` (directive compilation) |
+| Hermes CLI | only needed for `herompea mission submit` (directive compilation) |
 
 ## Install
 
 ```bash
-git clone https://github.com/zyxel-lyn/HOR.git
-cd HOR
+git clone https://github.com/zyxel-lyn/Herompea.git
+cd Herompea
 pip install -e .          # or: uv pip install -e .
 ```
 
-This installs the `hor` command (`hor.cli:main`).
+This installs the `herompea` command and keeps `hor` as a compatibility alias;
+both point to `hor.cli:main`.
 
 ## Verify
 
 ```bash
-hor doctor --database "$PWD/mission.db" --workspace "$PWD"
+herompea doctor --database "$PWD/mission.db" --workspace "$PWD"
 python -m unittest discover -s tests -t .
 ```
 
@@ -32,7 +33,7 @@ tests, 428 passed, 1 skipped and 1 failed
 (`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`,
 which invokes `hermes -z` without an explicit model).
 
-`hor doctor` prints one line per check and exits 2 when any performed check
+`herompea doctor` prints one line per check and exits 2 when any performed check
 fails. It checks that the `--database` path is absolute, that its parent
 directory exists, and that the database file exists; only when that file already
 exists does it try to open it as a mission store. Workspace existence and
@@ -53,4 +54,4 @@ missing database, never launches a worker, and does not check Hermes or REA.
 | `HOR_REA_NODE` / `HOR_REA_ENTRY` | explicit REA node and script |
 
 No provider is hardcoded. A worker model is always passed explicitly as
-`provider/model`, and HOR never falls back to another provider silently.
+`provider/model`, and Herompea never falls back to another provider silently.

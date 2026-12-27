@@ -1,4 +1,4 @@
-# State Machines and Valid Transitions (HOR v0.2)
+# State Machines and Valid Transitions (Herompea v0.2)
 
 Three nested state machines. Every transition is written to `events` with the
 actor and a reason, inside the same transaction as the state change.
