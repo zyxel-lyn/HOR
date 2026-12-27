@@ -69,7 +69,7 @@ Routing rules:
 ## Requirements
 
 - Windows 10/11 (the only tested platform).
-- Python 3.10+.
+- Python 3.10+ (the `requires-python` minimum; tested on 3.14 on Windows 11).
 - Hermes installed and configured (`HERMES_HOME`).
 - OMP installed with a reachable model gateway (for coding workflows).
 - REA installed with its node runtime and `rea.mjs` entrypoint (for artifact
@@ -78,7 +78,7 @@ Routing rules:
 ## Installation
 
 ```powershell
-git clone https://github.com/<owner>/HOR.git
+git clone https://github.com/zyxel-lyn/HOR.git
 cd HOR
 pip install -e .
 ```
@@ -97,9 +97,45 @@ distributions. HOR does not vendor them.
 All settings come from environment variables (see `config/hor.example.env`).
 Paths must be absolute; relative values are rejected with `ConfigError`.
 
+HOR does **not** read `.env` by itself. `load_config()` reads `os.environ` only,
+so the variables must be exported into the shell session before you run HOR.
+Copying the example file and loading it by hand works:
+
 ```powershell
 Copy-Item config\hor.example.env .env
-# edit .env, then load it into your shell
+# edit the paths in .env; HOR_WORKSPACE is mandatory and must be absolute
+Get-Content .env | Where-Object { $_ -match '^\s*[^#\s][^=]*=' } | ForEach-Object {
+  $k, $v = $_ -split '=', 2
+  Set-Item -Path "Env:$($k.Trim())" -Value $v.Trim()
+}
+```
+
+That snippet was run on Windows 11 with PowerShell 5.1, with the paths already
+edited to that machine: after it, `HOR_WORKSPACE` is set and `load_config()`
+returns without error. With only `HOR_WORKSPACE` set, `cfg.warnings` lists the
+missing OMP and REA configuration; HOR still loads.
+
+The run applies **after the paths in the copied file have been edited to match
+your system**. Loading successfully only means the variables are set and the
+configured paths are absolute; `load_config()` does not check that those
+directories, executables or model files exist, with one exception: a
+`HOR_WORKSPACE` that is not an existing directory is rejected. A value such as
+`C:/Users/<user>/AppData/Local/hermes` taken straight from
+`config/hor.example.env` loads without error while the directory does not exist.
+A successful load is therefore not evidence that Hermes, OMP or REA are
+installed or usable. `hor doctor` answers part of that question only: it checks
+the database path, whether the database file exists, and, when `--workspace` is
+given, that the directory exists and is writable. It accepts a configured
+`HOR_OMP_CLI` without testing that the file exists. It checks neither Hermes nor
+REA.
+
+Running HOR without installing the package: the package has no `__main__` module,
+so `python -m hor` fails. Use the module entry point from the repository root
+with `$env:PYTHONPATH = "src"`:
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m hor.cli --help
 ```
 
 | Variable | Required | Meaning |
@@ -113,6 +149,10 @@ Copy-Item config\hor.example.env .env
 
 ## Quick start
 
+Prerequisite: `HOR_WORKSPACE` must be set to an existing absolute directory
+(see Configuration). Without it `load_config()` raises
+`ConfigError: environment variable HOR_WORKSPACE is required`.
+
 ```python
 from hor import load_config
 from hor.routing import route
@@ -122,7 +162,7 @@ print(cfg.workspace, cfg.warnings)
 
 decision = route("Build a CLI todo app with unit tests")
 print(decision.primary, decision.agents, decision.reason)
-# Agent.OMP  (Agent.OMP,)  software engineering task -> OMP
+# Agent.OMP (<Agent.OMP: 'omp'>,) software engineering task -> OMP
 ```
 
 Install the persistent routing skill so new Hermes sessions route
@@ -153,41 +193,115 @@ node "$env:HOR_REA_NODE" "$env:HOR_REA_ENTRY" mcp
 **INTEGRATED** (development then artifact analysis): run the OMP task first,
 then point REA at the produced directory.
 
+## Mission engine and Mission CLI
+
+v0.2.0 ships a mission engine with a command line front end. The engine keeps
+persistent SQLite state (missions, tasks, runs, leases, fencing tokens, evidence
+and verifications), so a mission survives interruption and can be inspected or
+recovered later.
+
+How a mission runs:
+
+1. **Planning (Hermes).** `hor mission submit` compiles one master directive
+   into a validated task graph through the Hermes runtime. A graph with a
+   duplicate id, an unknown dependency, a cycle or an empty instruction is
+   refused before anything is written.
+2. **Execution (OMP).** `hor mission start` dispatches ready tasks to OMP as
+   separate worker processes. Each task runs only after its dependencies are
+   VERIFIED, so continuation needs no extra trigger.
+3. **Inspection (REA), where configured.** A task marked `inspection_required`
+   gets a REA `inspect_artifact` inspection of its artifact snapshot before
+   adjudication. This applies to tasks compiled by `mission submit`; see the
+   limitation below for `mission create --manifest`.
+4. **Evidence verification.** A task becomes VERIFIED only when the artifact
+   exists inside the workspace, its SHA-256 is recorded and the acceptance
+   check passes. With the CLI's deterministic acceptance policy the expected
+   content is compared literally; the semantic policy needs a reviewer and
+   otherwise leaves the task waiting for adjudication.
+5. **Owner-controlled recovery.** An orphaned or blocked run is resolved by the
+   owner with `hor mission resolve` using explicit task and run ids. HOR does
+   not retry an unknown outcome blindly.
+
+CLI surface (from `hor.cli.build_parser()`):
+
+| Command | Purpose |
+|---|---|
+| `hor mission create` | create a mission, optionally from a task manifest |
+| `hor mission submit` | compile a directive into tasks (Hermes runtime) |
+| `hor mission start` / `resume` | run the engine; one runner per mission |
+| `hor mission status` / `inspect` / `report` | observe tasks, runs, evidence, report |
+| `hor mission pause` / `stop` | lifecycle control (pause stops new dispatch) |
+| `hor mission resolve` | owner decision on a blocked or orphaned run |
+| `hor doctor` | check the database path, parent directory and file (opening it if present), optional workspace access, and OMP launcher discovery |
+
+Every command takes `--database <abs path>` and (except `create`/`submit`/`doctor`)
+`--mission-id <id>`. `--json` is available everywhere. Exit codes: 0 success,
+1 usage error reported by the command itself, 2 refused by the engine or
+rejected by the argument parser (the same code is returned when a started
+mission ends in a status other than COMPLETED, BOUNDED or PAUSED). See
+[docs/v0.2/cli-guide.md](docs/v0.2/cli-guide.md) for examples and the manifest
+format.
+
+`hor doctor` was run on a fresh workspace: with no database yet it exits 2 and
+prints the missing checks; after `mission create` it exits 0 with
+`database dapat dibuka: 1 mission, schema 3`. `doctor` creates nothing.
+
+Known limitation: **`mission create --manifest` cannot enable REA inspection.**
+The manifest is validated for `task_id`, `instruction` and `deps` only: a
+duplicate id, an unknown dependency, a self-dependency, a cycle, a non-object
+task or a task without `task_id`/`instruction` is refused before anything is
+written. `max_attempts` and `expected_content` are stored as given, without
+checks. The instruction check on this path tests truthiness, so a
+whitespace-only string is accepted here, while `mission submit` strips it.
+`inspection_required` is not stored by the manifest path at all; a field of
+that name is ignored. Only `mission submit` sets the flag (from the compiled
+plan). This is a documented defect; the engine is not changed in this
+documentation release.
+
+`max_attempts` is also stored without validation, and the store column is
+declared `INTEGER`. A JSON string that SQLite can read as a number is converted
+on the way in, so `"max_attempts": "3"` behaves like `3`. A string it cannot read
+as a number, for example `"banana"` or `""`, is kept as TEXT. Task claiming then
+compares that text with an integer, raises
+`TypeError: '>=' not supported between instances of 'int' and 'str'`, and the
+mission stays `RUNNING` with its task still `PENDING` and no run recorded.
+`mission start` and `mission resume` report `status: BOUNDED` and exit 0 in that
+state, so a repeated call looks like progress while nothing moves. Supply a
+positive integer for `max_attempts`; nothing validates or repairs the value, and
+a mission already in this state is not recovered by rerunning `start`.
+
 ## Testing status
 
-| Component | Status | Evidence |
-|---|---|---|
-| Hermes → OMP delegation | PASS | runner reported `agent_end=True`, `stop=stop` |
-| OMP → REA via MCP | PASS | OMP returned `rea` 7.1.0 with 285 tools |
-| End-to-end HOR | PASS | OMP wrote the result file, Hermes re-read it |
-| UAT OMP-ONLY | PASS | 9/9 tests, independently re-run by Hermes |
-| UAT INTEGRATED | PASS | 8/8 tests, REA `inspect_artifact` returned an `evidence_id` |
-| Unit tests (`tests/`) | PASS | `python -m unittest tests.test_routing` → 10 tests OK |
-| AC6 static (REA write-isolation, ACL audit) | **PASS** | 14,940 objects audited: Read & Execute only, 0 objects grant write/modify/delete |
-| AC6 runtime (write attempt as OMP account) | **PASS** | `omp_runner`, pid 27232: `create_succeeded=false`, `win32_error=5` (ERROR_ACCESS_DENIED), no probe left. Run 20261218_060752, 19/19 artifacts |
-
-Reproduce the unit tests:
+Automated suite on the v0.2.0 baseline (Windows 11, Python 3.14):
 
 ```powershell
-python -m unittest tests.test_routing -v
+python -m unittest discover -s tests -t .
 ```
+
+Result of that run: **430 tests collected, 428 passed, 1 skipped, 1 failed.**
+
+The single failure is
+`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`.
+It calls `hermes -z` without an explicit model, so it depends on the machine's
+default Hermes model configuration; it fails when that default points at an
+unavailable model. The same path passes through the CLI with an explicit model
+(`hor mission submit`). The test was not disabled or skipped.
+
+`python -m unittest tests.test_routing` runs 10 tests and passes; that is the
+routing subset only, not the whole suite. See
+[docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md) for the native
+Hermes x OMP x REA runtime acceptance record and its limitations.
 
 ## Known limitations
 
 - **Windows only.** Linux and macOS are untested; no claim is made.
-- **AC6: static PASS and runtime PASS**, with one documentation artifact
-  defect.
-  - *Static (ACL audit):* all 14,940 objects in the REA installation grant the
-    OMP account only Read & Execute (`0x1200A9`, no Deny ACE); nothing grants
-    write, delete, or permission change.
-  - *Runtime:* the OMP process attempted to create a file inside the REA
-    installation and the kernel refused it with `ERROR_ACCESS_DENIED`
-    (win32 5) while running as the non-administrator OMP account. No probe file
-    remained. Acceptance criteria were met.
-  - *Known defect (documented, not hidden):* `ac6.identity.txt` is 0 bytes,
-    because the helper writes it before assigning the identity value. The
-    actual process identity is still recorded in `ac6.api.json` and in the
-    stage log (`IDENTITY_CAPTURED`), so the evidence is not lost.
+- **REA installation isolation (AC6): reported PASS, evidence not in this
+  repository.** On the validation machine the REA installation granted the
+  separate OMP account Read & Execute only, and a write attempt from that
+  account was refused by the operating system. The detailed AC6 evidence files
+  are not part of the v0.2.0 tree, so the claim is reported here as status, not
+  as a reproducible artifact. The AC6 helper has a known documentation defect
+  (a zero-byte identity file written before the value is assigned).
 
 - **Routing is heuristic.** Keyword matching is intentionally simple; ambiguous
   requests may need an explicit agent name.
@@ -200,9 +314,8 @@ python -m unittest tests.test_routing -v
 
 ## Roadmap
 
-- Fix the `ac6.identity.txt` write-order defect in the AC6 script.
-- Prove `omp_runner`-context MCP handshake end to end.
-- Add a CLI (`hor route`, `hor run`) on top of the library.
+- Fix the AC6 evidence helper defect (identity file written before its value).
+- Prove the OMP-account MCP handshake end to end.
 - Broaden routing beyond keyword heuristics.
 - Add CI for the unit tests.
 
