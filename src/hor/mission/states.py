@@ -1,4 +1,4 @@
-"""State machines for the HOR v0.2 mission engine.
+"""State machines for the Herompea v0.2 mission engine.
 
 Pure, side-effect free. Three layers:
 

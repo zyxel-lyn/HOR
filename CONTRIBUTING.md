@@ -3,8 +3,8 @@
 ## Setup
 
 ```powershell
-git clone https://github.com/zyxel-lyn/HOR.git
-cd HOR
+git clone https://github.com/zyxel-lyn/Herompea.git
+cd Herompea
 pip install -e ".[dev]"
 Copy-Item config\hor.example.env .env
 ```

@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hor"
+name = "herompea"
 version = "0.2.0"
-description = "Multi-Agent Orchestration Framework integrating Hermes, Oh My Pi, and REA"
+description = "Local, evidence-driven AI agent orchestration with structured execution, artifact inspection, and verifiable outcomes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "HOR Project" }]
-keywords = ["multi-agent", "orchestration", "hermes", "omp", "rea"]
+authors = [{ name = "Herompea Project" }]
+keywords = ["herompea", "multi-agent", "orchestration", "hermes", "omp", "rea"]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: Microsoft :: Windows",
@@ -22,7 +22,10 @@ dependencies = []
 dev = ["pytest>=7"]
 
 [project.urls]
-Homepage = "https://github.com/zyxel-lyn/HOR"
+Homepage = "https://github.com/zyxel-lyn/Herompea"
+Repository = "https://github.com/zyxel-lyn/Herompea"
+Issues = "https://github.com/zyxel-lyn/Herompea/issues"
+Changelog = "https://github.com/zyxel-lyn/Herompea/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -35,4 +38,5 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [project.scripts]
-hor = "hor.cli:main"
+herompea = "hor.cli:main"
+hor = "hor.cli:main"  # compatibility alias; the module path stays hor.cli

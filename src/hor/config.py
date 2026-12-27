@@ -1,4 +1,4 @@
-"""HOR configuration loader.
+"""Herompea configuration loader.
 
 All machine-specific values come from environment variables so that the
 repository stays portable. See config/hor.example.env for the full list.
@@ -26,7 +26,7 @@ def _path(name: str, default: str | None = None, required: bool = False) -> str 
 
 @dataclass(frozen=True)
 class HorConfig:
-    """Resolved HOR configuration."""
+    """Resolved Herompea configuration."""
 
     workspace: str
     evidence_dir: str

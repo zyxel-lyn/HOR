@@ -1,4 +1,4 @@
-"""Dependency-aware selection tests (HOR v0.2 WP-02)."""
+"""Dependency-aware selection tests (Herompea v0.2 WP-02)."""
 import sys
 import unittest
 from pathlib import Path

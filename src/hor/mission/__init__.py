@@ -1,1 +1,1 @@
-"""HOR v0.2 mission engine (design stage)."""
+"""Herompea v0.2 mission engine (design stage)."""

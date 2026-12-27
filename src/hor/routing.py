@@ -1,4 +1,4 @@
-"""HOR agent routing: decide which specialist handles a task.
+"""Herompea agent routing: decide which specialist handles a task.
 
 Pure decision logic, no side effects. The orchestrator (Hermes) calls
 ``route`` and then delegates through the matching adapter.
@@ -10,7 +10,7 @@ from enum import Enum
 
 
 class Agent(str, Enum):
-    """The three agents that make up HOR."""
+    """The three agents that make up Herompea."""
 
     HERMES = "hermes"
     OMP = "omp"

@@ -6,10 +6,10 @@ From HOR v0.1.0-alpha (the released baseline, `1503145`) to v0.2.
 
 | Area | v0.1.0-alpha | v0.2 | Breaking? |
 |---|---|---|---|
-| CLI | none | `hor mission ...`, `hor doctor` | additive |
+| CLI | none | `herompea mission ...`, `herompea doctor` | additive |
 | Database schema | version 3 | version 3 + added columns and a partial UNIQUE index | **auto-migrated** |
 | Public Python API | `MissionStore` basics | same methods, stricter guards | behaviour change |
-| OMP output capture | file redirect | pipe + HOR-written files | internal |
+| OMP output capture | file redirect | pipe + Herompea-written files | internal |
 | Worker model | implicit default | explicit `provider/model` required | **caller must pass it** |
 
 ## Schema migration
@@ -37,7 +37,7 @@ completion).
 
 ## Deployment
 
-No merge, deployment or release is performed by HOR v0.2 development itself.
+No merge, deployment or release is performed by Herompea v0.2 development itself.
 The development branch is `feature/hor-v0.2-mission-engine`; `main` stays at the
 released baseline until the Project Owner approves.
 

@@ -1,4 +1,4 @@
-"""Worker adapter contract (HOR v0.2).
+"""Worker adapter contract (Herompea v0.2).
 
 WP-02R changes:
 - HOR-002: a structured result is required. Empty output or a ``[SILENT]``

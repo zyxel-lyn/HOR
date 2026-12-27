@@ -1,6 +1,6 @@
 # Limitations
 
-Honest list of what HOR v0.2 does **not** do. Each item says what exists
+Honest list of what Herompea v0.2 does **not** do. Each item says what exists
 instead, so nothing here is mistaken for a finished capability.
 
 ## Not implemented
@@ -16,9 +16,9 @@ instead, so nothing here is mistaken for a finished capability.
 
 ## Known platform constraints
 
-- OMP on this Windows install crashes when stdout is a FILE handle; HOR captures through a PIPE.
-- REA `inspect_artifact` rejects a single `.txt` file; HOR inspects the mission directory.
-- Hermes rejects an invented provider name; HOR passes only `-m`.
+- OMP on this Windows install crashes when stdout is a FILE handle; Herompea captures through a PIPE.
+- REA `inspect_artifact` rejects a single `.txt` file; Herompea inspects the mission directory.
+- Hermes rejects an invented provider name; Herompea passes only `-m`.
 - Empty pilot directories can stay locked by a process handle on Windows; git does not track them, so nothing is committed.
 
 ## Known limitations of the tests

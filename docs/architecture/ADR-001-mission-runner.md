@@ -7,7 +7,7 @@
 
 ## Context
 
-HOR v0.1 orchestrates Hermes, OMP and REA, but has no mission engine. The
+Herompea v0.1 orchestrates Hermes, OMP and REA, but has no mission engine. The
 previous BNB supervisor (`supervisor_tick.py`) relied on a cron tick to
 continue a mission, and WP-01 forensics found concrete defects:
 

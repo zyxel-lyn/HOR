@@ -1,4 +1,4 @@
-# Recovery Matrix (HOR v0.2)
+# Recovery Matrix (Herompea v0.2)
 
 Every crash window, what state the store can show, and what the runner may do
 next. The rule that dominates: **an unknown outcome with a possible side

@@ -1,4 +1,4 @@
-"""HOR: Hermes-OMP-REA multi-agent orchestration.
+"""Herompea: Hermes-OMP-REA multi-agent orchestration.
 
 Public surface of the package.
 """

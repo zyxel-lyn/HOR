@@ -1,4 +1,4 @@
-# Mission Runner: Pseudocode (HOR v0.2)
+# Mission Runner: Pseudocode (Herompea v0.2)
 
 Bounded external mission runner. Sequential continuation, no cron dependency.
 This is a **design document**, not executable code.

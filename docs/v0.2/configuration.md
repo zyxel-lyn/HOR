@@ -1,6 +1,6 @@
 # Configuration
 
-HOR is configured by explicit arguments and a small number of environment
+Herompea is configured by explicit arguments and a small number of environment
 variables. There is no hidden default provider and no silent fallback.
 
 ## Per mission (stored in SQLite)
@@ -36,7 +36,7 @@ variables. There is no hidden default provider and no silent fallback.
 
 Always explicit, as `provider/model` (for example
 `hrt/deepseek-v4.1-flash-1214`). A model without a provider prefix is rejected
-before any worker starts. If a provider fails, HOR reports the failure; it does
+before any worker starts. If a provider fails, Herompea reports the failure; it does
 not switch providers.
 
 ## Runner state
@@ -48,4 +48,4 @@ is ignored only after the recorded process is confirmed dead by creation time.
 ## Database
 
 One SQLite file per mission (WAL mode, foreign keys on, busy timeout 5 s).
-`hor doctor` reports the schema version and whether the file opens.
+`herompea doctor` reports the schema version and whether the file opens.

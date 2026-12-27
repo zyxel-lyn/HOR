@@ -1,1 +1,1 @@
-"""Test package for HOR."""
+"""Test package for Herompea."""
