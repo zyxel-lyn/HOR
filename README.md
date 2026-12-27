@@ -103,6 +103,39 @@ pip install -e ".[dev]"
 Hermes, OMP and REA are **external dependencies**: install them from their own
 distributions. Herompea does not vendor them.
 
+### Migrating an existing HOR installation
+
+Herompea was previously named HOR and its Python distribution was named `hor`.
+The new distribution is `herompea`, but it still ships the same `hor` import
+package and both console scripts, `herompea` and the compatibility alias `hor`.
+
+The two distributions cannot coexist in one environment: they claim the same
+`hor/` module tree and the same `hor` launcher, so whichever is installed last
+overwrites the shared files. Uninstall the old distribution first, then install
+Herompea from its checkout:
+
+```bash
+python -m pip uninstall hor
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+If an environment already holds both distributions, remove both and install
+Herompea again:
+
+```bash
+python -m pip uninstall hor herompea
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+The package named `hor` on PyPI is a different, unrelated project. Never use it
+as the source of a HOR or Herompea installation. The `HOR_*` environment
+variables and `config/hor.example.env` are unchanged by the rename. Full
+procedure: [docs/v0.2/installation.md](docs/v0.2/installation.md#migrating-from-hor).
+
 ## Configuration
 
 All settings come from environment variables (see `config/hor.example.env`).

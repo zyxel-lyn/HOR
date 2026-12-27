@@ -43,6 +43,82 @@ otherwise. The OMP check is launcher discovery through `find_omp()`: an explicit
 `[OK] OMP tersedia` is not proof that OMP can run. `doctor` never creates a
 missing database, never launches a worker, and does not check Hermes or REA.
 
+## Migrating from HOR
+
+Herompea is the current name of the project previously published as HOR. Two
+things changed and one did not:
+
+| Item | HOR (old) | Herompea (new) |
+|---|---|---|
+| Distribution name | `hor` | `herompea` |
+| Primary console script | `hor` | `herompea` |
+| Compatibility console script | none | `hor` (same `hor.cli:main`) |
+| Python import package | `hor` | `hor` (unchanged) |
+| Environment variables | `HOR_*` | `HOR_*` (unchanged) |
+| Database schema | version 0.2.0 | version 0.2.0 (unchanged) |
+
+### Coexistence is not supported
+
+Both distributions install the same `hor/` package tree and the same `hor`
+launcher, so they cannot share one environment. Installing `herompea` over an
+existing `hor` install does not fail, but the two distributions end up owning
+the same files. Measured consequences:
+
+- Uninstalling the old `hor` distribution afterwards deletes module files that
+  `herompea` still registers. `import hor` then fails with
+  `ModuleNotFoundError: No module named 'hor'`, the `hor` script disappears and
+  `herompea --help` exits 1 with the same error.
+- Installing the old `hor` distribution last overwrites the launcher, so
+  `herompea --help` prints `usage: hor ...` instead of its own usage line.
+
+Do not rely on a mixed environment. Pick one of the two procedures below.
+
+### Migrate an existing HOR installation
+
+Run these commands in the environment where the old distribution is installed,
+and from a Herompea source checkout:
+
+```bash
+python -m pip uninstall hor
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+`pip uninstall hor` removes only the distribution of this project. It does not
+touch the unrelated package of the same name on PyPI, which is a different
+project and must never be used as the source of a HOR or Herompea installation.
+
+`pip install -e .` installs from the current checkout. Use `pip install
+herompea` instead once a release is available on an index you trust; at the time
+of writing nothing is published.
+
+Expected result: `herompea --help` prints `usage: herompea [-h] {mission,doctor} ...`
+and `hor --help` prints `usage: hor [-h] {mission,doctor} ...`, both exit 0, and
+`python -c "import hor; print(hor.__version__)"` prints `0.2.0`.
+
+### Recover an environment that already has both
+
+If both distributions are present, remove both before installing again:
+
+```bash
+python -m pip uninstall hor herompea
+python -m pip install -e .
+herompea --help
+hor --help
+```
+
+This path was measured: after removing both and reinstalling the new
+distribution, both commands work again and `import hor` resolves to `herompea`.
+
+### What does not change
+
+Configuration stays identical. `HOR_WORKSPACE`, `HOR_EVIDENCE_DIR`,
+`HOR_OMP_CLI`, `HOR_REA_*` and the other `HOR_*` variables keep their names, and
+`config/hor.example.env` keeps its path. The mission database schema, the mission
+lifecycle and every CLI subcommand are unchanged, so an existing database opens
+as before.
+
 ## Environment variables
 
 | Variable | Purpose |
