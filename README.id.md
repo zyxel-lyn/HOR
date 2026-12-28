@@ -199,13 +199,15 @@ siklus, atau `instruction` kosong ditolak sebelum ada yang ditulis.
 - `max_attempts` wajib integer positif. Nilai lain (mis. `"banana"`, desimal, boolean, `null`)
   ditolak dengan exit 1 sebelum mission atau task ditulis. Baris lama di database yang masih
   menyimpan nilai non-integer ditolak secara terkontrol saat claim (exit 2) dan mission ditandai
-  `BLOCKED`; pemulihan lewat keputusan owner (`mission resolve`). Nilai tidak pernah diganti default.
+  `BLOCKED`; pemulihan lewat keputusan owner (`mission reopen`). Nilai tidak pernah diganti default.
 - `mission create --manifest` sekarang menyimpan `inspection_required` (boolean) ke task. Policy
   persisten itu menjadi dasar gate inspeksi: manifest yang hilang, rusak, atau berbeda tidak dapat
   menurunkan kewajiban inspeksi, dan evidence harus milik mission serta run yang sama.
-- Penolakan claim dibedakan: batas terjadwal (`BOUNDED`, exit 0), contention sementara (mission
-  tetap `RUNNING`), dan kegagalan material (`BLOCKED`, exit 2).
-- Test suite deterministik terakhir: 450 tes, 448 lulus, 2 skip (kedua skip bersifat opt-in dan
+- Penolakan claim dibedakan: batas terjadwal (`BOUNDED`, exit 0), contention sementara (lease,
+  dependency belum VERIFIED, database sibuk, mission tidak lagi `RUNNING`; mission tetap `RUNNING`),
+  dan kegagalan material (`BLOCKED`, exit 2). Mission `BLOCKED` dibuka kembali oleh owner lewat
+  `mission reopen --mission-id <id> --reason <text>`.
+- Test suite deterministik terakhir: 456 tes, 454 lulus, 2 skip (kedua skip bersifat opt-in dan
   melaporkan dirinya sendiri: `HOR_REAL_HERMES=1` untuk Hermes nyata, `HOR_INTEGRATION=1` untuk OMP).
 - Python 3.10 belum diuji secara runtime; Linux/macOS belum tervalidasi.
 - `herompea doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.

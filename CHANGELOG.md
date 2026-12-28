@@ -10,7 +10,7 @@
   `BOUNDED` and exits 0. A legacy row that still holds a non-integer value is
   refused in a controlled way at claim time: the mission is persisted as
   `BLOCKED` with its reason and the CLI exits 2; recovery stays an owner
-  decision (`mission resolve`). Values are never replaced with a default.
+  decision (`mission reopen`). Values are never replaced with a default.
 - `mission create --manifest` stores `inspection_required`. The persisted task
   policy is the base gate for required inspections, so a missing, corrupt or
   disagreeing manifest cannot lower it, and inspection evidence must belong to

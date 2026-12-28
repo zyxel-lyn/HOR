@@ -28,9 +28,15 @@ variables. There is no hidden default provider and no silent fallback.
 Three outcomes are reported differently: a bounded stop (mission deadline or
 `max_tasks` budget used up) ends the invocation as `BOUNDED` with exit 0; a
 transient contention (lease held, dependency not yet VERIFIED, resource lock,
-task not in a claimable state) leaves the mission `RUNNING`; a material refusal
-(retries exhausted, a legacy non-integer budget row) persists the mission as
-`BLOCKED` and exits 2.
+task not in a claimable state, mission no longer RUNNING, or a busy/locked
+database) leaves the mission `RUNNING`; a material refusal (retries exhausted,
+a legacy non-integer budget row) persists the mission as `BLOCKED` and exits 2.
+
+`BLOCKED` is a holding state, not a dead end: the owner reopens it with
+`mission reopen --mission-id <id> --reason <text>`, which records a
+`resolution` event and refuses while a worker of that mission is confirmed
+alive. `mission resolve` adjudicates an exited run (`rearm` / `cancel` /
+`accept-partial`); it does not move a mission out of `BLOCKED`.
 
 ## Environment
 

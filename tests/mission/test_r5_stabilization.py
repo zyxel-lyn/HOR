@@ -369,5 +369,96 @@ class PostAuditFindingsTests(unittest.TestCase):
         self.assertFalse(db.exists())
 
 
+class TransientContentionTests(TxnBase):
+    """Audit #1: a transient refusal never parks a RUNNING mission in BLOCKED."""
+
+    def _running(self, tid="A"):
+        mid = self.store.create_mission("t", self.tmp)
+        self.store.add_task(mid, tid, tid, f"kerjakan {tid}", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        return mid
+
+    def test_mission_not_running_is_contention_not_material(self):
+        mid = self.store.create_mission("p", self.tmp)
+        self.store.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "mulai")
+        self.store.mission_to(mid, MissionState.PAUSED, "owner", "jeda")
+        with self.assertRaises(ClaimContention) as cm:
+            self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.assertNotIsInstance(cm.exception, BudgetExhausted)
+
+    def test_locked_database_keeps_mission_running(self):
+        mid = self._running()
+
+        class _Locked(MissionStore):
+            def claim(self, *a, **kw):
+                raise sqlite3.OperationalError("database is locked")
+
+        locked = _Locked(self.db)
+        try:
+            r = MissionRunner(locked, _NullAdapter(), self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+            self.assertFalse(res.material_failure)
+            self.assertEqual(res.status, "BOUNDED")
+            self.assertEqual(locked.get_mission(mid)["status"], "RUNNING")
+            self.assertEqual(locked.get_task("A")["status"], "PENDING")
+            self.assertTrue(any("sqlite" in n for n in res.notes), res.notes)
+        finally:
+            locked.close()
+
+
+class BlockedMissionRecoveryTests(TxnBase):
+    """Audit #2: BLOCKED is a holding state with a documented owner way out."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _blocked(self):
+        mid = self.store.create_mission("b", self.tmp)
+        self.store.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        self.store.mission_to(mid, MissionState.BLOCKED, "runner", "claim ditolak material")
+        return mid
+
+    def test_reopen_needs_an_explicit_reason(self):
+        mid = self._blocked()
+        with self.assertRaises(StoreError):
+            self.store.reopen_mission(mid, "   ")
+        with self.assertRaises(StoreError):
+            self.store.reopen_mission(mid, "alasan", actor="runner")
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_reopen_only_applies_to_blocked(self):
+        mid = self.store.create_mission("r", self.tmp)
+        self.store.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        with self.assertRaises(StoreError):
+            self.store.reopen_mission(mid, "tidak perlu")
+
+    def test_cli_reopen_records_an_owner_resolution_event(self):
+        mid = self._blocked()
+        code, out, err = self._cli(["mission", "reopen", "--mission-id", mid,
+                                    "--database", self.db, "--reason", "perbaiki task"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("BLOCKED -> RUNNING", out)
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+        row = self.store._con.execute(
+            "SELECT actor, detail FROM events WHERE kind='resolution' AND mission_id=?",
+            (mid,)).fetchone()
+        self.assertEqual(row["actor"], "owner")
+        self.assertIn("perbaiki task", row["detail"])
+
+    def test_start_refusal_names_the_real_recovery_command(self):
+        mid = self._blocked()
+        code, out, err = self._cli(["mission", "start", "--mission-id", mid,
+                                    "--database", self.db, "--max-tasks", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("mission reopen", out + err)
+
+
 if __name__ == "__main__":
     unittest.main()

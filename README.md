@@ -277,7 +277,7 @@ How a mission runs:
    content is compared literally; the semantic policy needs a reviewer and
    otherwise leaves the task waiting for adjudication.
 5. **Owner-controlled recovery.** An orphaned or blocked run is resolved by the
-   owner with `herompea mission resolve` using explicit task and run ids. Herompea does
+   owner with `herompea mission reopen` using an explicit mission id and reason. Herompea does
    not retry an unknown outcome blindly.
 
 CLI surface (from `hor.cli.build_parser()`):
@@ -289,7 +289,8 @@ CLI surface (from `hor.cli.build_parser()`):
 | `herompea mission start` / `resume` | run the engine; one runner per mission |
 | `herompea mission status` / `inspect` / `report` | observe tasks, runs, evidence, report |
 | `herompea mission pause` / `stop` | lifecycle control (pause stops new dispatch) |
-| `herompea mission resolve` | owner decision on a blocked or orphaned run |
+| `herompea mission reopen` | owner reopens a mission parked `BLOCKED` (explicit mission id and reason) |
+| `herompea mission resolve` | owner adjudication of an exited run: rearm / cancel / accept-partial |
 | `herompea doctor` | check the database path, parent directory and file (opening it if present), optional workspace access, and OMP launcher discovery |
 
 Every command takes `--database <abs path>` and (except `create`/`submit`/`doctor`)
@@ -320,7 +321,7 @@ A mission or task already in the database is not repaired: a row written by an
 older version that still holds a non-integer `max_attempts` is refused at claim
 time in a controlled way (exit 2, no traceback), and the mission is persisted as
 `BLOCKED` with the reason. Recovery is an owner decision through
-`mission resolve`. Values are never replaced with a default.
+`mission reopen`. Values are never replaced with a default.
 
 Claim refusals have three distinct outcomes, and the CLI reports them
 differently. A **bounded stop** (the mission deadline passed, or the `max_tasks`
@@ -345,14 +346,14 @@ Automated suite after R5 engine stabilization (deterministic — no network, no 
 python -m pytest tests/mission -q -p no:cacheprovider --tb=short -rs
 ```
 
-Result of that run: **450 collected, 448 passed, 2 skipped** (`SubmitEndToEnd` real-Hermes variant is opt-in via `HOR_REAL_HERMES=1`; `test_omp_integration` is opt-in via `HOR_INTEGRATION=1`). Both skips are reported explicitly — never silently skipped or passed.
+Result of that run: **456 collected, 454 passed, 2 skipped** (`SubmitEndToEnd` real-Hermes variant is opt-in via `HOR_REAL_HERMES=1`; `test_omp_integration` is opt-in via `HOR_INTEGRATION=1`). Both skips are reported explicitly — never silently skipped or passed.
 
 The deterministic `SubmitEndToEnd::test_submit_persists_the_plan` now runs through a fake Hermes executable (`HOR_HERMES_CLI`) and asserts the persisted plan directly from the disposable SQLite database: `plan_json`, `directive_sha256`, task ids/deps/`expected_content`/`inspection_required` all stored. The old failure ("Hermes tidak menghasilkan task apa pun" exit 2 from the real default model) is gone from the default run.
 
 The fixed defects:
-- `max_attempts` is a positive-integer contract; `"banana"` / `""` / booleans / decimals are refused with exit 1 before anything is written. A legacy row holding a non-integer is refused at claim time: `mission` persists `BLOCKED`, CLI exits 2, recovery via `mission resolve`.
+- `max_attempts` is a positive-integer contract; `"banana"` / `""` / booleans / decimals are refused with exit 1 before anything is written. A legacy row holding a non-integer is refused at claim time: `mission` persists `BLOCKED`, CLI exits 2, recovery via `mission reopen`.
 - `mission create --manifest` stores `inspection_required` (`true` → `1` on the task row). The persisted policy is the base inspection gate; a missing, corrupt or foreign manifest cannot lower it, and evidence must belong to the same mission.
-- Claim refusals are three distinct outcomes: bounded stop → `BOUNDED` exit 0; transient contention (lease held, dependency not VERIFIED, resource lock, task not claimable) → mission stays `RUNNING`; material refusal (retries exhausted, legacy non-integer budget row) → mission persists `BLOCKED`, CLI exits 2.
+- Claim refusals are three distinct outcomes: bounded stop → `BOUNDED` exit 0; transient contention (lease held, dependency not VERIFIED, resource lock, task not claimable, mission no longer RUNNING, busy database) → mission stays `RUNNING`; material refusal (retries exhausted, legacy non-integer budget row) → mission persists `BLOCKED`, CLI exits 2. A `BLOCKED` mission is reopened by the owner with `mission reopen --mission-id <id> --reason <text>`.
 - `immediate()` is nesting-safe via SQLite savepoints; a failing task addition leaves no partial mission.
 - `docs/architecture/schema-v0.2.sql` is now generated from `src/hor/mission/schema.py` (schema_version 3) by `render_ddl()` and locked by `DocParityTests` (line-exact parity plus executable-doc equivalence; `.gitattributes` pins the file to LF so a Windows checkout cannot drift it).
 

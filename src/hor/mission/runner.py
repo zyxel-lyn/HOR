@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -143,8 +144,8 @@ class MissionRunner:
         elif MissionState(m["status"]) is MissionState.BLOCKED:
             # BLOCKED bukan izin untuk mencoba lagi: harus lewat owner resolution.
             res.status = "BLOCKED"
-            res.reason = ("mission BLOCKED: selesaikan lewat 'mission resolve "
-                          "--task-id ... --run-id ... --decision ...' sebelum start/resume")
+            res.reason = ("mission BLOCKED: buka kembali lewat 'mission reopen "
+                          "--mission-id ... --reason ...' (keputusan owner) sebelum start/resume")
             return res
         elif MissionState(m["status"]) is not MissionState.RUNNING:
             res.status = m["status"]
@@ -222,10 +223,18 @@ class MissionRunner:
                     res.reason = res.reason or f"claim {tid} ditunda: {e}"
                     res.notes.append(f"contention {tid}: {e}")
                     break
+                except sqlite3.OperationalError as e:
+                    # R5-01 (audit #1): a locked or busy database is contention
+                    # from another process, not a defect of this task. The
+                    # mission stays RUNNING and the next invocation retries; a
+                    # transient lock never parks a mission in BLOCKED.
+                    res.reason = res.reason or f"claim {tid} tertunda (database): {e}"
+                    res.notes.append(f"sqlite transient {tid}: {e}")
+                    break
                 except Exception as e:  # noqa: BLE001
                     # R5-01: a material claim refusal (attempt budget exhausted,
-                    # malformed legacy row, lease held) must not be reported as a
-                    # successful bounded run. Persist BLOCKED, the only resumable
+                    # malformed legacy row, no quota left) must not be reported as
+                    # a successful bounded run. Persist BLOCKED, the only resumable
                     # holding state, and return non-zero from the CLI.
                     res.status = "BLOCKED"
                     res.reason = f"claim {tid} gagal: {e}"

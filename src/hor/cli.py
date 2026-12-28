@@ -321,6 +321,8 @@ def _run_engine(args, mission_id: str | None = None) -> int:
     finally:
         store.close()
     human = [f"status: {res.status}"]
+    if res.reason:
+        human.append(f"reason: {res.reason}")
     if res.recovery_actions:
         human += ["recovery:"] + [f"  {a}" for a in res.recovery_actions]
     human += [f"  {t}: {f} -> {o} ({s}s)" for t, f, o, s in res.transitions]
@@ -443,6 +445,18 @@ def cmd_pause(args) -> int:
 
 def cmd_stop(args) -> int:
     return _lifecycle(args, MissionState.STOPPED)
+
+
+def cmd_reopen(args) -> int:
+    """Keputusan owner membuka kembali mission BLOCKED (R5-01, audit #2)."""
+    store = _store(args)
+    try:
+        status = store.reopen_mission(args.mission_id, args.reason)
+    finally:
+        store.close()
+    _emit(args, f"mission {args.mission_id}: BLOCKED -> {status} (keputusan owner)",
+          {"mission_id": args.mission_id, "status": status, "changed": True})
+    return EXIT_OK
 
 
 def cmd_resolve(args) -> int:
@@ -690,6 +704,11 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--decision", required=True, choices=["rearm", "cancel", "accept-partial"])
     rv.add_argument("--reason", required=True)
     rv.set_defaults(func=cmd_resolve)
+
+    ro = msub.add_parser("reopen", help="owner: buka kembali mission BLOCKED (alasan eksplisit)")
+    common(ro)
+    ro.add_argument("--reason", required=True)
+    ro.set_defaults(func=cmd_reopen)
 
     doc = sub.add_parser("doctor", help="periksa kesiapan environment")
     doc.add_argument("--database", required=True)

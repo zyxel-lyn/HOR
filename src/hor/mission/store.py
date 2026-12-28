@@ -474,7 +474,11 @@ class MissionStore:
                 raise ClaimContention(f"task tidak dapat diklaim: status {t['status']}")
             m = self.get_mission(t["mission_id"])
             if MissionState(m["status"]) is not MissionState.RUNNING:
-                raise StoreError(f"mission tidak RUNNING: {m['status']}")
+                # R5-01 (audit #1): the mission moved on underneath this
+                # invocation (paused, stopped, blocked by another actor). That is
+                # contention, not a defect of the task: the runner must leave the
+                # mission exactly as it is instead of parking it in BLOCKED.
+                raise ClaimContention(f"mission tidak RUNNING: {m['status']}")
             if m["deadline_at"] and _parse_ts(m["deadline_at"]) <= datetime.now(timezone.utc):
                 raise BudgetExhausted(
                     f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
@@ -906,6 +910,40 @@ class MissionStore:
             return TaskState.VERIFIED.value
 
     # -------------------------------------------------- owner resolution
+    def reopen_mission(self, mission_id: str, reason: str, actor: str = "owner") -> str:
+        """R5-01 (audit #2): the owner's way out of BLOCKED.
+
+        A mission parked in BLOCKED by a material refusal had no recovery path:
+        start/resume refuse it, pause is not a legal transition and resolve_task
+        only touches a task row. This explicit, reasoned owner action moves
+        BLOCKED -> RUNNING. It refuses while any worker of the mission is
+        confirmed alive, so it can never paper over a running process.
+        """
+        if not reason or not reason.strip():
+            raise StoreError("pembukaan kembali mission butuh alasan eksplisit")
+        if actor not in OWNER_ACTORS:
+            raise StoreError(f"aktor {actor!r} tidak diizinkan (owner: {sorted(OWNER_ACTORS)})")
+        with self.immediate():
+            m = self.get_mission(mission_id)
+            cur = MissionState(m["status"])
+            if cur is not MissionState.BLOCKED:
+                raise StoreError(
+                    f"mission {cur.value}: hanya BLOCKED yang dapat dibuka kembali oleh owner")
+            from .recovery import OWNER_DECIDES as _OWNER_DECIDES, plan_recovery
+            plan = plan_recovery(self._con, mission_id)
+            alive = [v for v in plan.verdicts
+                     if v.verdict == _OWNER_DECIDES and v.worker_alive]
+            if alive:
+                raise StoreError(
+                    "worker masih terkonfirmasi hidup untuk mission ini: "
+                    + ", ".join(f"{v.task_id}/pid {v.worker_pid}" for v in alive))
+            mission(cur, MissionState.RUNNING)  # legal table
+            self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
+                              (MissionState.RUNNING.value, utcnow(), mission_id))
+            self._event("resolution", actor, mission_id=mission_id, frm=cur,
+                        to=MissionState.RUNNING, detail="reopen: " + reason)
+            return MissionState.RUNNING.value
+
     def resolve_task(self, mission_id: str, task_id: str, run_id: str,
                      decision: str, reason: str, actor: str = "owner") -> str:
         """Owner adjudication of one EXITED run: rearm, cancel or accept-partial.
