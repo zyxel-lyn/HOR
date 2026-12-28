@@ -281,7 +281,8 @@ class MissionStore:
                     manifest_pos=task.get("manifest_pos", i),
                     max_attempts=task.get("max_attempts", 2),
                     expected_content=task.get("expected_content"),
-                    inspection_required=task.get("inspection_required", False))
+                    inspection_required=task.get("inspection_required", False),
+                    artifact_dir=task.get("artifact_dir"))
         return mid
 
     def get_mission(self, mission_id: str) -> sqlite3.Row:
@@ -916,8 +917,11 @@ class MissionStore:
         A mission parked in BLOCKED by a material refusal had no recovery path:
         start/resume refuse it, pause is not a legal transition and resolve_task
         only touches a task row. This explicit, reasoned owner action moves
-        BLOCKED -> RUNNING. It refuses while any worker of the mission is
-        confirmed alive, so it can never paper over a running process.
+        BLOCKED -> RUNNING. It refuses while the recovery plan of the mission
+        holds any verdict other than REARM_SAFE or RESOLVED_BY_OWNER: BLOCKED
+        (dispatch marker without worker identity), OWNER_DECIDES (worker
+        confirmed alive) and FACTS_UNKNOWN (worker identity or status cannot be
+        established). It never stops a worker and never changes ownership itself.
         """
         if not reason or not reason.strip():
             raise StoreError("pembukaan kembali mission butuh alasan eksplisit")
@@ -929,14 +933,17 @@ class MissionStore:
             if cur is not MissionState.BLOCKED:
                 raise StoreError(
                     f"mission {cur.value}: hanya BLOCKED yang dapat dibuka kembali oleh owner")
-            from .recovery import OWNER_DECIDES as _OWNER_DECIDES, plan_recovery
+            from .recovery import REARM_SAFE, RESOLVED_BY_OWNER, plan_recovery
             plan = plan_recovery(self._con, mission_id)
-            alive = [v for v in plan.verdicts
-                     if v.verdict == _OWNER_DECIDES and v.worker_alive]
-            if alive:
+            unsafe = [v for v in plan.verdicts
+                      if v.verdict not in (REARM_SAFE, RESOLVED_BY_OWNER)]
+            if unsafe:
                 raise StoreError(
-                    "worker masih terkonfirmasi hidup untuk mission ini: "
-                    + ", ".join(f"{v.task_id}/pid {v.worker_pid}" for v in alive))
+                    "reopen ditolak: run belum aman untuk dilanjutkan: "
+                    + ", ".join(
+                        f"task {v.task_id} run {v.run_id} verdict {v.verdict}"
+                        + (f" pid {v.worker_pid}" if v.worker_pid is not None else "")
+                        for v in unsafe))
             mission(cur, MissionState.RUNNING)  # legal table
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (MissionState.RUNNING.value, utcnow(), mission_id))

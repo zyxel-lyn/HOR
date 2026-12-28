@@ -28,14 +28,21 @@ variables. There is no hidden default provider and no silent fallback.
 Three outcomes are reported differently: a bounded stop (mission deadline or
 `max_tasks` budget used up) ends the invocation as `BOUNDED` with exit 0; a
 transient contention (lease held, dependency not yet VERIFIED, resource lock,
-task not in a claimable state, mission no longer RUNNING, or a busy/locked
-database) leaves the mission `RUNNING`; a material refusal (retries exhausted,
-a legacy non-integer budget row) persists the mission as `BLOCKED` and exits 2.
+task not in a claimable state, mission no longer RUNNING, or SQLite
+`SQLITE_BUSY` (5) / `SQLITE_LOCKED` (6) including extended codes such as
+`SQLITE_BUSY_SNAPSHOT` (517)) leaves the mission `RUNNING`; a material refusal
+(retries exhausted, a legacy non-integer budget row, or any other SQLite error
+such as `no such table`, `attempt to write a readonly database` or
+`disk I/O error`) persists the mission as `BLOCKED` and exits 2. A SQLite error
+without `sqlite_errorcode` counts as transient only when its message says
+`locked` or `busy`.
 
 `BLOCKED` is a holding state, not a dead end: the owner reopens it with
 `mission reopen --mission-id <id> --reason <text>`, which records a
-`resolution` event and refuses while a worker of that mission is confirmed
-alive. `mission resolve` adjudicates an exited run (`rearm` / `cancel` /
+`resolution` event. Reopen is refused while the recovery plan holds any verdict
+other than `REARM_SAFE` or `RESOLVED_BY_OWNER` (`BLOCKED`, `OWNER_DECIDES`,
+`FACTS_UNKNOWN`); it never stops a worker or changes ownership itself.
+`mission resolve` adjudicates an exited run (`rearm` / `cancel` /
 `accept-partial`); it does not move a mission out of `BLOCKED`.
 
 ## Environment

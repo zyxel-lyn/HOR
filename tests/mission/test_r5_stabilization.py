@@ -8,16 +8,20 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 
+from hor.adapters.base import ProcessGone  # noqa: E402
 from hor.cli import CliError, _validate_tasks, main  # noqa: E402
 from hor.mission.runner import MissionRunner  # noqa: E402
-from hor.mission.states import MissionState  # noqa: E402
+from hor.mission.states import GuardError, MissionState  # noqa: E402
 from hor.mission.store import (BudgetExhausted, ClaimContention, MissionStore,  # noqa: E402
                                RunFacts, StoreError)
 from hor.mission.worker import WorkerKind  # noqa: E402
@@ -458,6 +462,245 @@ class BlockedMissionRecoveryTests(TxnBase):
                                     "--database", self.db, "--max-tasks", "1"])
         self.assertEqual(code, 2)
         self.assertIn("mission reopen", out + err)
+
+
+class PostAudit2Tests(TxnBase):
+    """R5-07: audit #2 corrections (F5 SQLite classification, F6 reopen gate,
+    F7 artifact_dir on submit, F8 GuardError exit code)."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _running(self, tid="A"):
+        mid = self.store.create_mission("p2", self.tmp)
+        self.store.add_task(mid, tid, tid, f"kerjakan {tid}", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        return mid
+
+    def _run_with_claim_error(self, exc):
+        mid = self._running()
+
+        class _Failing(MissionStore):
+            def claim(self, *a, **kw):
+                raise exc
+
+        failing = _Failing(self.db)
+        try:
+            r = MissionRunner(failing, _NullAdapter(), self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        finally:
+            failing.close()
+        return res, mid
+
+    # ---------------------------------------------------------------- F5
+    def test_no_such_table_is_material_blocked(self):
+        res, mid = self._run_with_claim_error(sqlite3.OperationalError("no such table: tasks"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertIn("OperationalError", res.reason)
+        self.assertIn("no such table: tasks", res.reason)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+        self.assertEqual(self.store.get_task("A")["status"], "PENDING")
+
+    def test_no_such_table_cli_exits_2(self):
+        ws = Path(tempfile.mkdtemp(prefix="f5cli_"))
+        db = ws / "m.db"
+        code, out, _err = self._cli(["mission", "create", "--name", "m", "--workspace",
+                                     str(ws), "--database", str(db), "--json"])
+        self.assertEqual(code, 0)
+        mid = json.loads(out)["mission_id"]
+        st = MissionStore(db)
+        st.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        st.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        st.close()
+        with mock.patch.object(MissionStore, "claim",
+                               side_effect=sqlite3.OperationalError("no such table: tasks")):
+            code, _out, err = self._cli(["mission", "start", "--mission-id", mid,
+                                         "--database", str(db), "--max-tasks", "1"])
+        self.assertEqual(code, 2, err)
+        con = sqlite3.connect(db)
+        status = con.execute("SELECT status FROM missions WHERE mission_id=?",
+                             (mid,)).fetchone()[0]
+        con.close()
+        self.assertEqual(status, "BLOCKED")
+
+    def test_readonly_database_is_material_blocked(self):
+        res, mid = self._run_with_claim_error(
+            sqlite3.OperationalError("attempt to write a readonly database"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_disk_io_error_is_material_blocked(self):
+        res, mid = self._run_with_claim_error(sqlite3.OperationalError("disk I/O error"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_unpersisted_blocked_keeps_material_failure_and_notes(self):
+        mid = self._running()
+        with mock.patch.object(MissionStore, "claim",
+                               side_effect=sqlite3.OperationalError("disk I/O error")), \
+             mock.patch.object(MissionStore, "mission_to",
+                               side_effect=sqlite3.OperationalError(
+                                   "attempt to write a readonly database")):
+            r = MissionRunner(self.store, _NullAdapter(), self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertTrue(any("persist BLOCKED gagal" in n for n in res.notes), res.notes)
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+
+    def test_locked_message_without_errorcode_stays_transient(self):
+        res, mid = self._run_with_claim_error(sqlite3.OperationalError("database is locked"))
+        self.assertEqual(res.status, "BOUNDED")
+        self.assertFalse(res.material_failure)
+        self.assertTrue(any("sqlite transient" in n for n in res.notes), res.notes)
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+        self.assertEqual(self.store.get_task("A")["status"], "PENDING")
+
+    def test_extended_busy_code_517_is_transient(self):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = 517      # SQLITE_BUSY_SNAPSHOT (primary 5)
+        res, mid = self._run_with_claim_error(exc)
+        self.assertEqual(res.status, "BOUNDED")
+        self.assertFalse(res.material_failure)
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+
+    def test_errorcode_decides_over_message(self):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = 1        # SQLITE_ERROR: not busy/locked
+        res, mid = self._run_with_claim_error(exc)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+
+    # ---------------------------------------------------------------- F6
+    def _blocked(self, mid):
+        self.store.mission_to(mid, MissionState.BLOCKED, "runner", "uji reopen")
+
+    def test_reopen_refused_for_blocked_marker_without_identity(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self._blocked(mid)
+        with self.assertRaises(StoreError) as cm:
+            self.store.reopen_mission(mid, "coba buka")
+        msg = str(cm.exception)
+        self.assertIn("A", msg)
+        self.assertIn(c.run_id, msg)
+        self.assertIn("BLOCKED", msg)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+        self.assertIsNone(self.store.get_run(c.run_id)["worker_pid"])
+
+    def test_reopen_refused_for_facts_unknown(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 424242, 1)
+        self._blocked(mid)
+        with mock.patch("hor.adapters.base.process_identity",
+                        side_effect=ProcessGone(424242)):
+            with self.assertRaises(StoreError) as cm:
+                self.store.reopen_mission(mid, "coba buka")
+        msg = str(cm.exception)
+        self.assertIn("A", msg)
+        self.assertIn(c.run_id, msg)
+        self.assertIn("FACTS_UNKNOWN", msg)
+        self.assertIn("424242", msg)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_reopen_refused_for_live_owner_decides(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 12345, 1000)
+        self._blocked(mid)
+        with mock.patch("hor.adapters.base.process_identity", return_value=1000):
+            with self.assertRaises(StoreError) as cm:
+                self.store.reopen_mission(mid, "coba buka")
+        msg = str(cm.exception)
+        self.assertIn("OWNER_DECIDES", msg)
+        self.assertIn("12345", msg)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_reopen_allowed_for_resolved_by_owner(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 424242, 1)
+        with mock.patch("hor.adapters.base.process_identity",
+                        side_effect=ProcessGone(424242)):
+            self.store.resolve_task(mid, "A", c.run_id, "cancel", "worker terbukti mati")
+        self.assertEqual(self.store.get_run(c.run_id)["owner_decision"], "cancel")
+        self._blocked(mid)
+        with mock.patch("hor.adapters.base.process_identity",
+                        side_effect=ProcessGone(424242)):
+            status = self.store.reopen_mission(mid, "run sudah diputuskan owner")
+        self.assertEqual(status, "RUNNING")
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+
+    def test_reopen_allowed_for_rearm_safe(self):
+        mid = self._running()
+        self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)  # no dispatch marker
+        self._blocked(mid)
+        status = self.store.reopen_mission(mid, "belum pernah dispatch")
+        self.assertEqual(status, "RUNNING")
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+
+    # ---------------------------------------------------------------- F7
+    def test_submit_fills_artifact_dir(self):
+        ws = Path(tempfile.mkdtemp(prefix="sub_art_"))
+        fake = ws / "fake_hermes.py"
+        called = ws / "hermes_called.txt"
+        tasks = [
+            {"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
+             "expected_content": "A:alpha"},
+            {"task_id": "B", "instruction": "Tulis B.txt dari A.txt berisi B:beta",
+             "deps": ["A"], "expected_content": "B:beta"}]
+        fake.write_text(
+            "import json, pathlib, sys\n"
+            "pathlib.Path(" + repr(str(called)) + ").write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n"
+            "print(json.dumps(" + repr({"tasks": tasks, "unresolved": []}) + "))\n",
+            encoding="utf-8")
+        if os.name == "nt":
+            launcher = ws / "hermes_fake.cmd"
+            launcher.write_text(f'@echo off\r\n"{sys.executable}" "{fake}" %*\r\n', encoding="utf-8")
+        else:
+            launcher = ws / "hermes_fake"
+            launcher.write_text(f'#!{sys.executable}\nexec(open({str(fake)!r}).read())\n', encoding="utf-8")
+            launcher.chmod(0o755)
+        directive = ("1. Tulis A.txt berisi: A:alpha\n"
+                     "2. Tulis B.txt dari A.txt berisi: B:beta\n")
+        (ws / "directive.md").write_text(directive, encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8",
+               "HOR_HERMES_CLI": f'"{launcher}"'}
+        r = subprocess.run([sys.executable, "-m", "hor.cli", "mission", "submit",
+                            "--workspace", str(ws), "--database", str(ws / "m.db"),
+                            "--directive-file", str(ws / "directive.md"), "--json"],
+                           cwd=str(ROOT), capture_output=True, text=True, timeout=180, env=env)
+        self.assertTrue(called.is_file(), "Hermes palsu tidak terpanggil")
+        self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+        con = sqlite3.connect(ws / "m.db")
+        rows = con.execute("SELECT task_id, artifact_dir FROM tasks "
+                           "ORDER BY manifest_pos").fetchall()
+        con.close()
+        self.assertEqual([t for t, _ in rows], ["A", "B"])
+        self.assertEqual([d for _, d in rows], [str(ws.resolve())] * 2)
+
+    # ---------------------------------------------------------------- F8
+    def test_guard_error_exits_2(self):
+        with mock.patch.object(MissionStore, "reopen_mission",
+                               side_effect=GuardError("guard uji")):
+            code, _out, err = self._cli(["mission", "reopen", "--mission-id", "x",
+                                         "--database", self.db, "--reason", "uji"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("GuardError", err)
 
 
 if __name__ == "__main__":

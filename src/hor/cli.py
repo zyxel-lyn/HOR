@@ -24,7 +24,7 @@ from pathlib import Path
 from .adapters.base import AdapterError
 from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
 from .mission.runner import MissionRunner
-from .mission.states import MissionState, TaskState, TransitionError
+from .mission.states import GuardError, MissionState, TaskState, TransitionError
 from .mission.store import MissionStore, StoreError
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
@@ -381,7 +381,8 @@ def cmd_submit(args) -> int:
             {"task_id": t.task_id, "title": t.task_id, "instruction": t.instruction,
              "deps": list(t.deps), "manifest_pos": i,
              "expected_content": t.expected_content,
-             "inspection_required": t.inspector is not None}
+             "inspection_required": t.inspector is not None,
+             "artifact_dir": str(ws)}
             for i, t in enumerate(plan.tasks)]
         mid = store.create_mission_with_tasks(
             args.name or "submitted", str(ws), plan_tasks, max_tasks=args.max_tasks)
@@ -729,10 +730,12 @@ def main(argv: list[str] | None = None) -> int:
     except CliError as e:
         print(f"error: {e}", file=sys.stderr)
         return e.code
-    except (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
+    except (StoreError, TransitionError, GuardError, AdapterError, sqlite3.DatabaseError,
               OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
-        # Engine refusals (TransitionError, StoreError, ...) are reported as a
-        # refusal with a real message, never as a traceback.
+        # Engine refusals (TransitionError, StoreError, GuardError, ...) are
+        # reported as a refusal with a real message, never as a traceback.
+        # GuardError subclasses ValueError, so it must be listed BEFORE the
+        # ValueError (usage error, exit 1) handler below.
         print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
         return EXIT_REFUSED
     except ValueError as e:  # noqa: BLE001

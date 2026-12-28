@@ -37,6 +37,21 @@ from .recovery import BLOCKED, OWNER_DECIDES, RecoveryPlan, apply_recovery, plan
 ACCEPTANCE_DETERMINISTIC = "deterministic"
 ACCEPTANCE_SEMANTIC = "semantic"
 
+def _sqlite_transient(exc: BaseException) -> bool:
+    """R5-07 (F5): only SQLITE_BUSY (5) / SQLITE_LOCKED (6) are transient.
+
+    Extended codes count by their primary code (``code & 0xFF``), e.g.
+    SQLITE_BUSY_SNAPSHOT (517). Python >= 3.11 exposes ``sqlite_errorcode`` on
+    errors from a real database; a manually built exception has no attribute, so
+    the message must name ``locked`` or ``busy`` to be treated as contention.
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (int(code) & 0xFF) in (5, 6)
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 # A verification function receives (task_id, run_id, artifact_path) and returns
 # (machine_ok, semantic_ok, reason). WP-06 owns the general engine; a mission
 # supplies a narrow deterministic fixture in the meantime.
@@ -223,13 +238,20 @@ class MissionRunner:
                     res.reason = res.reason or f"claim {tid} ditunda: {e}"
                     res.notes.append(f"contention {tid}: {e}")
                     break
-                except sqlite3.OperationalError as e:
-                    # R5-01 (audit #1): a locked or busy database is contention
-                    # from another process, not a defect of this task. The
-                    # mission stays RUNNING and the next invocation retries; a
-                    # transient lock never parks a mission in BLOCKED.
-                    res.reason = res.reason or f"claim {tid} tertunda (database): {e}"
-                    res.notes.append(f"sqlite transient {tid}: {e}")
+                except sqlite3.Error as e:
+                    if _sqlite_transient(e):
+                        # R5-01 (audit #1): a locked or busy database is contention
+                        # from another process, not a defect of this task. The
+                        # mission stays RUNNING and the next invocation retries; a
+                        # transient lock never parks a mission in BLOCKED.
+                        res.reason = res.reason or f"claim {tid} tertunda (database): {e}"
+                        res.notes.append(f"sqlite transient {tid}: {e}")
+                        break
+                    # R5-07 (F5): any other SQLite failure (no such table, a
+                    # readonly database, disk I/O error) is material, never BOUNDED.
+                    res.status = "BLOCKED"
+                    res.reason = f"claim {tid} gagal: {type(e).__name__}: {e}"
+                    res.material_failure = True
                     break
                 except Exception as e:  # noqa: BLE001
                     # R5-01: a material claim refusal (attempt budget exhausted,
@@ -359,10 +381,7 @@ class MissionRunner:
                 pass
             self._worker = None
 
-        # reconcile + one durable report
-        verdict, pending = self.store.reconcile(mission_id)
-        if res.material_failure and verdict not in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS",
-                                                    "FAILED"):
+        if res.material_failure:
             # R5-01: a material claim refusal is NOT a bounded stop. Reconciling
             # alone leaves the mission RUNNING and the CLI would exit 0 (false
             # success), so the failure is persisted as BLOCKED with its reason;
@@ -373,8 +392,15 @@ class MissionRunner:
                 self.store.mission_to(mission_id, MissionState.BLOCKED, "runner",
                                       res.reason[:500])
             except Exception as e:  # noqa: BLE001
+                # R5-07 (F5): the BLOCKED status could not be persisted (e.g. a
+                # readonly database). Never claim the row changed; keep the
+                # material failure so the CLI still exits 2.
                 res.notes.append(f"persist BLOCKED gagal: {e}")
             return res
+
+        # reconcile + one durable report
+        verdict, pending = self.store.reconcile(mission_id)
+
         res.status = verdict
         if pending and verdict != "INCOMPLETE":
             res.reason = "pending: " + ",".join(pending)
