@@ -213,6 +213,33 @@ def _load_manifest_file(path: str) -> dict:
     return data
 
 
+def _coerce_max_attempts(value, tid: str) -> int:
+    """R5-01: integer positif sebagai kontrak utama. Tolak boolean, desimal,
+    null, objek, array, string numerik, dan nilai di luar kapasitas SQLite."""
+    if isinstance(value, bool):
+        raise CliError(f"max_attempts {tid} harus integer positif, bukan boolean")
+    if value is None:
+        raise CliError(f"max_attempts {tid} tidak boleh null")
+    if isinstance(value, float):
+        raise CliError(f"max_attempts {tid} tidak boleh desimal")
+    if not isinstance(value, int):
+        raise CliError(f"max_attempts {tid} harus integer positif")
+    if value <= 0:
+        raise CliError(f"max_attempts {tid} harus positif (diberi {value})")
+    if value > 9223372036854775807:
+        raise CliError(f"max_attempts {tid} melebihi kapasitas penyimpanan SQLite")
+    return value
+
+
+def _coerce_inspection_required(value, tid: str) -> bool:
+    """R5-02: inspeksi wajib boolean asli. Tolak 'true'/'false', angka, null."""
+    if value is None:
+        raise CliError(f"inspection_required {tid} tidak boleh null")
+    if not isinstance(value, bool):
+        raise CliError(f"inspection_required {tid} harus boolean (true/false)")
+    return value
+
+
 def _validate_tasks(tasks: list[dict]) -> list[dict]:
     """Validate the task graph BEFORE anything is written."""
     ids: set[str] = set()
@@ -231,6 +258,10 @@ def _validate_tasks(tasks: list[dict]) -> list[dict]:
             raise CliError(f"deps {tid} harus list")
         if tid in deps:
             raise CliError(f"task {tid} bergantung pada dirinya sendiri")
+        task["max_attempts"] = _coerce_max_attempts(
+            task.get("max_attempts", 2), tid)
+        task["inspection_required"] = _coerce_inspection_required(
+            task.get("inspection_required", False), tid)
     for task in tasks:
         for d in task.get("deps") or []:
             if d not in ids:
@@ -260,13 +291,10 @@ def cmd_create(args) -> int:
     tasks = _validate_tasks(_load_manifest_file(args.manifest)["tasks"]) if args.manifest else []
     store = _store(args)
     try:
-        mid = store.create_mission(args.name, str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(tasks):
-            store.add_task(mid, task["task_id"], task.get("title") or task["task_id"],
-                           task["instruction"], deps=task.get("deps") or [],
-                           manifest_pos=task.get("manifest_pos", i),
-                           max_attempts=task.get("max_attempts", 2),
-                           expected_content=task.get("expected_content"))
+        # R5-01: mission + tasks are one atomic unit; a late task failure
+        # leaves no partial mission behind.
+        mid = store.create_mission_with_tasks(
+            args.name, str(ws), tasks, max_tasks=args.max_tasks)
     finally:
         store.close()
     _emit(args, f"mission dibuat: {mid}\n  task: {len(tasks)}",

@@ -25,7 +25,7 @@ from typing import Callable, Protocol
 
 from .selection import TaskView, select_next
 from .states import MissionState, TaskState
-from .store import Claim, MissionStore, RunFacts
+from .store import BudgetExhausted, Claim, ClaimContention, MissionStore, RunFacts
 from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
 from .verify import Reviewer, VerificationRequest, machine_verify
@@ -86,6 +86,7 @@ class RunnerResult:
     recovery: RecoveryPlan | None = None
     recovery_actions: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    material_failure: bool = False
 
 
 class MissionRunner:
@@ -208,9 +209,27 @@ class MissionRunner:
                         tid, adapter=str(getattr(self.adapter.kind, "value", self.adapter.kind)),
                         provider_model=self.provider_model, owner_pid=runner_pid,
                         owner_created_epoch_ms=runner_created)
+                except BudgetExhausted as e:
+                    # R5-01: a bounded stop is not a failure. The invocation
+                    # budget or the mission deadline really did end this round.
+                    res.reason = res.reason or f"claim {tid} ditolak: {e}"
+                    break
+                except ClaimContention as e:
+                    # R5-01: transient contention (lease held, concurrent state
+                    # change, dependency not yet verified, resource lock). The
+                    # mission stays RUNNING so the next invocation retries; it
+                    # is never parked in BLOCKED for someone else's lease.
+                    res.reason = res.reason or f"claim {tid} ditunda: {e}"
+                    res.notes.append(f"contention {tid}: {e}")
+                    break
                 except Exception as e:  # noqa: BLE001
+                    # R5-01: a material claim refusal (attempt budget exhausted,
+                    # malformed legacy row, lease held) must not be reported as a
+                    # successful bounded run. Persist BLOCKED, the only resumable
+                    # holding state, and return non-zero from the CLI.
                     res.status = "BLOCKED"
                     res.reason = f"claim {tid} gagal: {e}"
+                    res.material_failure = True
                     break
                 self._log(res, tid, "READY", "CLAIMED")
 
@@ -333,6 +352,20 @@ class MissionRunner:
 
         # reconcile + one durable report
         verdict, pending = self.store.reconcile(mission_id)
+        if res.material_failure and verdict not in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS",
+                                                    "FAILED"):
+            # R5-01: a material claim refusal is NOT a bounded stop. Reconciling
+            # alone leaves the mission RUNNING and the CLI would exit 0 (false
+            # success), so the failure is persisted as BLOCKED with its reason;
+            # recovery stays an explicit owner decision (BLOCKED -> RUNNING).
+            res.status = "BLOCKED"
+            res.reason = res.reason or "claim ditolak secara material"
+            try:
+                self.store.mission_to(mission_id, MissionState.BLOCKED, "runner",
+                                      res.reason[:500])
+            except Exception as e:  # noqa: BLE001
+                res.notes.append(f"persist BLOCKED gagal: {e}")
+            return res
         res.status = verdict
         if pending and verdict != "INCOMPLETE":
             res.reason = "pending: " + ",".join(pending)
@@ -680,24 +713,41 @@ class MissionRunner:
         return self._artifacts.get(task_id)
 
     def _missing_required_inspections(self, mission_id: str) -> list[str]:
-        """Tasks that require an inspection but have no persisted REA evidence."""
+        """Tasks that require an inspection but have no persisted REA evidence.
+
+        R5-02: the persistent policy (``tasks.inspection_required``) is the base
+        gate; a persisted run manifest can only ADD a requirement, never remove
+        one. A manifest that disappeared or disagrees cannot downgrade the gate.
+        """
         missing: list[str] = []
         for row in self.store.tasks(mission_id):
             if row["status"] != TaskState.VERIFIED.value:
                 continue
+            required = bool(row["inspection_required"])
             manifest_path = Path(self.evidence_dir) / "manifests"
-            required = False
             if manifest_path.is_dir():
                 for f in manifest_path.glob("*.json"):
-                    data = json.loads(f.read_text(encoding="utf-8"))
+                    # A corrupted or foreign manifest must never break the gate
+                    # AND must never lower it: unreadable files are skipped, the
+                    # DB policy above still stands.
+                    try:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
                     if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
                         required = True
                         break
             if not required:
                 continue
+            # R5-02: evidence from a DIFFERENT mission must not satisfy the
+            # gate, and an evidence row whose run belongs to another mission
+            # (empty/mismatched run_id) is not accepted either.
             has_evidence = self.store._con.execute(
-                "SELECT COUNT(*) FROM evidence WHERE task_id=? AND kind='rea_inspection'",
-                (row["task_id"],)).fetchone()[0]
+                "SELECT COUNT(*) FROM evidence WHERE task_id=? AND kind='rea_inspection' "
+                "AND mission_id=?",
+                (row["task_id"], mission_id)).fetchone()[0]
             if not has_evidence:
                 missing.append(row["task_id"])
         return missing
