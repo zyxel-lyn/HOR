@@ -2,7 +2,10 @@
 
 Deterministic only: no network, no model provider, no real REA server.
 """
+import contextlib
 import hashlib
+import io
+import json
 import os
 import sqlite3
 import sys
@@ -257,6 +260,66 @@ class B26InspectionPolicyTests(TxnBase):
         r = MissionRunner(self.store, _NullAdapter(), self.tmp, None, "hrt/x",
                           evidence_dir=os.path.join(self.tmp, "ev"))
         self.assertEqual(r._missing_required_inspections(mid), [])
+
+class ClaimRefusalCliTests(unittest.TestCase):
+    """R5-01: the CLI reports the three claim outcomes with distinct exits."""
+
+    def _mission(self, *tids, max_tasks=None, legacy_banana=False):
+        ws = Path(tempfile.mkdtemp(prefix="cli_r5_"))
+        db = ws / "m.db"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["mission", "create", "--name", "m", "--workspace", str(ws),
+                         "--database", str(db), "--json"])
+        self.assertEqual(code, 0)
+        mid = json.loads(buf.getvalue())["mission_id"]
+        st = MissionStore(db)
+        for i, tid in enumerate(tids):
+            st.add_task(mid, tid, tid, f"kerjakan {tid}", manifest_pos=i)
+        st.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        st.close()
+        con = sqlite3.connect(db)
+        if legacy_banana:
+            con.execute("UPDATE tasks SET max_attempts='banana' WHERE task_id=?", (tids[0],))
+        if max_tasks is not None:
+            con.execute("UPDATE missions SET max_tasks=?", (max_tasks,))
+        con.commit()
+        con.close()
+        return mid, db
+
+    def _start(self, mid, db):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["mission", "start", "--mission-id", mid, "--database", str(db)])
+        con = sqlite3.connect(db)
+        status = con.execute("SELECT status FROM missions").fetchone()[0]
+        con.close()
+        return code, status
+
+    def test_material_refusal_persists_blocked_and_exits_2(self):
+        mid, db = self._mission("A", legacy_banana=True)
+        code, status = self._start(mid, db)
+        self.assertEqual(code, 2)
+        self.assertEqual(status, "BLOCKED")
+
+    def test_exhausted_budget_is_bounded_and_exits_0(self):
+        mid, db = self._mission("A", max_tasks=0)
+        code, status = self._start(mid, db)
+        self.assertEqual(code, 0)
+        self.assertEqual(status, "RUNNING")
+
+    def test_invalid_manifest_exits_1_without_writing(self):
+        ws = Path(tempfile.mkdtemp(prefix="cli_bad_"))
+        mf = ws / "manifest.json"
+        mf.write_text(json.dumps({"tasks": [{"task_id": "A", "instruction": "x",
+                                            "max_attempts": "banana"}]}), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["mission", "create", "--name", "m", "--workspace", str(ws),
+                         "--database", str(ws / "m.db"), "--manifest", str(mf)])
+        self.assertEqual(code, 1)
+        self.assertFalse((ws / "m.db").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
