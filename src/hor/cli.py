@@ -21,10 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .adapters.base import AdapterError
 from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
 from .mission.runner import MissionRunner
-from .mission.states import MissionState, TaskState
-from .mission.store import MissionStore
+from .mission.states import MissionState, TaskState, TransitionError
+from .mission.store import MissionStore, StoreError
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
 TERMINAL = {MissionState.COMPLETED.value, MissionState.FAILED.value, MissionState.STOPPED.value}
@@ -372,13 +373,16 @@ def cmd_submit(args) -> int:
 
     store = _store(args)
     try:
-        mid = store.create_mission(args.name or "submitted", str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(plan.tasks):
-            store.add_task(mid, task.task_id, task.task_id, task.instruction,
-                           deps=list(task.deps), manifest_pos=i,
-                           expected_content=task.expected_content,
-                           inspection_required=task.inspector is not None,
-                           artifact_dir=str(ws))
+        # R5 fix: mission + every task is ONE transaction. A late task
+        # validation failure rolls the whole unit back: no partial mission.
+        plan_tasks = [
+            {"task_id": t.task_id, "title": t.task_id, "instruction": t.instruction,
+             "deps": list(t.deps), "manifest_pos": i,
+             "expected_content": t.expected_content,
+             "inspection_required": t.inspector is not None}
+            for i, t in enumerate(plan.tasks)]
+        mid = store.create_mission_with_tasks(
+            args.name or "submitted", str(ws), plan_tasks, max_tasks=args.max_tasks)
         out = ws / "evidence" / "directive-plan.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(plan.to_json(), encoding="utf-8")
@@ -706,19 +710,17 @@ def main(argv: list[str] | None = None) -> int:
     except CliError as e:
         print(f"error: {e}", file=sys.stderr)
         return e.code
-    except Exception as e:  # noqa: BLE001
+    except (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
+              OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
         # Engine refusals (TransitionError, StoreError, ...) are reported as a
         # refusal with a real message, never as a traceback.
-        from .mission.store import StoreError
-        from .mission.states import TransitionError
-        from .adapters.base import AdapterError
-        if isinstance(e, (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
-                          OSError, subprocess.SubprocessError)):
-            # A missing runtime (OMP, REA, a shell) is an environment problem:
-            # report it structurally instead of faking execution success.
-            print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
-            return EXIT_REFUSED
-        raise
+        print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ValueError as e:  # noqa: BLE001
+        # Invalid argument values (e.g. --max-tasks -1, non-boolean manifest
+        # field) are usage errors: exit 1, never a traceback.
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
     except KeyboardInterrupt:
         return 130
 

@@ -742,12 +742,15 @@ class MissionRunner:
             if not required:
                 continue
             # R5-02: evidence from a DIFFERENT mission must not satisfy the
-            # gate, and an evidence row whose run belongs to another mission
-            # (empty/mismatched run_id) is not accepted either.
+            # gate. The row must be bound to THIS mission AND to a run that
+            # belongs to this mission and this task, so a row with a NULL or
+            # foreign run_id (for example inserted by hand, or orphaned after
+            # its run was deleted) cannot satisfy the requirement.
             has_evidence = self.store._con.execute(
-                "SELECT COUNT(*) FROM evidence WHERE task_id=? AND kind='rea_inspection' "
-                "AND mission_id=?",
-                (row["task_id"], mission_id)).fetchone()[0]
+                "SELECT COUNT(*) FROM evidence e JOIN runs r ON r.run_id = e.run_id "
+                "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
+                "AND e.run_id IS NOT NULL AND r.mission_id=? AND r.task_id=e.task_id",
+                (row["task_id"], mission_id, mission_id)).fetchone()[0]
             if not has_evidence:
                 missing.append(row["task_id"])
         return missing

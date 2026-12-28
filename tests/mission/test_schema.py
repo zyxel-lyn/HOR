@@ -201,11 +201,14 @@ class DocParityTests(unittest.TestCase):
 
     def test_doc_matches_renderer(self):
         raw = SCHEMA.read_bytes()
-        rendered = render_ddl()
-        self.assertEqual(raw, rendered.encode("utf-8"),
+        rendered = render_ddl().encode("utf-8")
+        # R5 fix: the generated doc must match the renderer regardless of the
+        # checkout's line-ending normalization (core.autocrlf on Windows would
+        # otherwise leave CRLF in the working tree while the renderer emits LF).
+        self.assertEqual(raw.splitlines(), rendered.splitlines(),
                          "docs/architecture/schema-v0.2.sql drifted from "
                          "hor.mission.schema.render_ddl(); regenerate it, do not edit by hand")
-        self.assertNotIn(b"\r", raw)
+        self.assertNotIn(b"\r\n", raw)
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
 
     def test_doc_header_is_generated_marker(self):

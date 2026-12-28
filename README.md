@@ -322,18 +322,18 @@ time in a controlled way (exit 2, no traceback), and the mission is persisted as
 `BLOCKED` with the reason. Recovery is an owner decision through
 `mission resolve`. Values are never replaced with a default.
 
-Claim refusals have three distinct meanings, and the CLI reports them
+Claim refusals have three distinct outcomes, and the CLI reports them
 differently. A **bounded stop** (the mission deadline passed, or the `max_tasks`
 budget is used up) ends the invocation normally: `status: BOUNDED`, exit 0. A
 **transient contention** (another actor holds the lease, a dependency is not
-VERIFIED yet, a resource lock is held) leaves the mission `RUNNING` so the next
-invocation picks the work up again. A **material refusal** (retries exhausted, a
-legacy row that cannot be used, a task that is not claimable) persists the
-mission as `BLOCKED` and the CLI exits 2.
+VERIFIED yet, a resource lock is held, the task is not in a claimable state)
+leaves the mission `RUNNING` so the next invocation picks the work up again. A
+**material refusal** (retries exhausted, a legacy row that cannot be used)
+persists the mission as `BLOCKED` and the CLI exits 2.
 
 Required inspection is gated on the persisted task policy, not on a file that can
 disappear: a VERIFIED task whose `inspection_required` is `1` stays unaccepted
-until an `rea_inspection` evidence row exists for the same mission, and a missing,
+until an `rea_inspection` evidence row exists for the same mission and run, and a missing,
 corrupt or disagreeing manifest cannot drop that requirement. Only a manifest
 that adds the requirement is honoured.
 
@@ -345,16 +345,16 @@ Automated suite after R5 engine stabilization (deterministic — no network, no 
 python -m pytest tests/mission -q -p no:cacheprovider --tb=short -rs
 ```
 
-Result of that run: **455 tests collected, 455 passed, 2 skipped** (`SubmitEndToEnd` real-Hermes variant is opt-in via `HOR_REAL_HERMES=1`; `test_omp_integration` is opt-in via `HOR_INTEGRATION=1`). Both skips are reported explicitly — never silently skipped or passed.
+Result of that run: **450 collected, 448 passed, 2 skipped** (`SubmitEndToEnd` real-Hermes variant is opt-in via `HOR_REAL_HERMES=1`; `test_omp_integration` is opt-in via `HOR_INTEGRATION=1`). Both skips are reported explicitly — never silently skipped or passed.
 
 The deterministic `SubmitEndToEnd::test_submit_persists_the_plan` now runs through a fake Hermes executable (`HOR_HERMES_CLI`) and asserts the persisted plan directly from the disposable SQLite database: `plan_json`, `directive_sha256`, task ids/deps/`expected_content`/`inspection_required` all stored. The old failure ("Hermes tidak menghasilkan task apa pun" exit 2 from the real default model) is gone from the default run.
 
 The fixed defects:
 - `max_attempts` is a positive-integer contract; `"banana"` / `""` / booleans / decimals are refused with exit 1 before anything is written. A legacy row holding a non-integer is refused at claim time: `mission` persists `BLOCKED`, CLI exits 2, recovery via `mission resolve`.
 - `mission create --manifest` stores `inspection_required` (`true` → `1` on the task row). The persisted policy is the base inspection gate; a missing, corrupt or foreign manifest cannot lower it, and evidence must belong to the same mission.
-- Claim refusals are three distinct outcomes: bounded stop → `BOUNDED` exit 0; transient contention (lease held / dependency not VERIFIED) → mission stays `RUNNING`; material refusal → mission persists `BLOCKED`, CLI exits 2.
+- Claim refusals are three distinct outcomes: bounded stop → `BOUNDED` exit 0; transient contention (lease held, dependency not VERIFIED, resource lock, task not claimable) → mission stays `RUNNING`; material refusal (retries exhausted, legacy non-integer budget row) → mission persists `BLOCKED`, CLI exits 2.
 - `immediate()` is nesting-safe via SQLite savepoints; a failing task addition leaves no partial mission.
-- `docs/architecture/schema-v0.2.sql` is now generated from `src/hor/mission/schema.py` (schema_version 3) by `render_ddl()` and locked by `DocParityTests` (byte-exact parity + executable-doc equivalence).
+- `docs/architecture/schema-v0.2.sql` is now generated from `src/hor/mission/schema.py` (schema_version 3) by `render_ddl()` and locked by `DocParityTests` (line-exact parity plus executable-doc equivalence; `.gitattributes` pins the file to LF so a Windows checkout cannot drift it).
 
 ```powershell
 python -m unittest tests.test_routing   # routing subset only, not the whole suite

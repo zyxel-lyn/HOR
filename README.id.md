@@ -202,10 +202,10 @@ siklus, atau `instruction` kosong ditolak sebelum ada yang ditulis.
   `BLOCKED`; pemulihan lewat keputusan owner (`mission resolve`). Nilai tidak pernah diganti default.
 - `mission create --manifest` sekarang menyimpan `inspection_required` (boolean) ke task. Policy
   persisten itu menjadi dasar gate inspeksi: manifest yang hilang, rusak, atau berbeda tidak dapat
-  menurunkan kewajiban inspeksi, dan evidence harus milik mission yang sama.
+  menurunkan kewajiban inspeksi, dan evidence harus milik mission serta run yang sama.
 - Penolakan claim dibedakan: batas terjadwal (`BOUNDED`, exit 0), contention sementara (mission
   tetap `RUNNING`), dan kegagalan material (`BLOCKED`, exit 2).
-- Test suite deterministik terakhir: 455 tes, 455 lulus, 2 skip (kedua skip bersifat opt-in dan
+- Test suite deterministik terakhir: 450 tes, 448 lulus, 2 skip (kedua skip bersifat opt-in dan
   melaporkan dirinya sendiri: `HOR_REAL_HERMES=1` untuk Hermes nyata, `HOR_INTEGRATION=1` untuk OMP).
 - Python 3.10 belum diuji secara runtime; Linux/macOS belum tervalidasi.
 - `herompea doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.

@@ -27,10 +27,10 @@ variables. There is no hidden default provider and no silent fallback.
 
 Three outcomes are reported differently: a bounded stop (mission deadline or
 `max_tasks` budget used up) ends the invocation as `BOUNDED` with exit 0; a
-transient contention (lease held, dependency not yet VERIFIED, resource lock)
-leaves the mission `RUNNING`; a material refusal (retries exhausted, a legacy
-non-integer budget row, task not claimable) persists the mission as `BLOCKED`
-and exits 2.
+transient contention (lease held, dependency not yet VERIFIED, resource lock,
+task not in a claimable state) leaves the mission `RUNNING`; a material refusal
+(retries exhausted, a legacy non-integer budget row) persists the mission as
+`BLOCKED` and exits 2.
 
 ## Environment
 

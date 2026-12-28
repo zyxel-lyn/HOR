@@ -261,6 +261,21 @@ class B26InspectionPolicyTests(TxnBase):
                           evidence_dir=os.path.join(self.tmp, "ev"))
         self.assertEqual(r._missing_required_inspections(mid), [])
 
+    def test_evidence_without_a_run_of_this_task_does_not_satisfy_the_gate(self):
+        """Audit finding: a rea_inspection row with NULL/foreign run_id must not count."""
+        mid = self.store.create_mission_with_tasks("g6", self.tmp, [
+            {"task_id": "A", "instruction": "x", "inspection_required": True}])
+        self._verified("A")
+        self.store._con.execute(
+            "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,source,"
+            "fencing_token,created_at,note) VALUES ('e2','A',NULL,?,'rea_inspection','p','s','rea',1,"
+            "'2026-01-01T00:00:00Z',NULL)", (mid,))
+        self.store._con.commit()
+        r = MissionRunner(self.store, _NullAdapter(), self.tmp, None, "hrt/x",
+                          evidence_dir=os.path.join(self.tmp, "ev"))
+        self.assertEqual(r._missing_required_inspections(mid), ["A"])
+
+
 class ClaimRefusalCliTests(unittest.TestCase):
     """R5-01: the CLI reports the three claim outcomes with distinct exits."""
 
@@ -319,6 +334,39 @@ class ClaimRefusalCliTests(unittest.TestCase):
                          "--database", str(ws / "m.db"), "--manifest", str(mf)])
         self.assertEqual(code, 1)
         self.assertFalse((ws / "m.db").exists())
+
+class PostAuditFindingsTests(unittest.TestCase):
+    """R5 corrections raised by the independent audit (2026-12-28)."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_negative_max_tasks_is_a_usage_error_not_a_traceback(self):
+        ws = Path(tempfile.mkdtemp(prefix="cli_neg_"))
+        code, _out, err = self._cli(["mission", "create", "--name", "neg",
+                                     "--workspace", str(ws), "--database", str(ws / "m.db"),
+                                     "--max-tasks", "-1"])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("max_tasks", err)
+
+    def test_submit_is_atomic_when_a_late_task_is_invalid(self):
+        ws = Path(tempfile.mkdtemp(prefix="sub_atomic_"))
+        mf = ws / "manifest.json"
+        mf.write_text(json.dumps({"tasks": [
+            {"task_id": "A", "instruction": "do A", "expected_content": "x"},
+            {"task_id": "B", "instruction": "do B", "deps": ["A"],
+             "max_attempts": "banana"}]}), encoding="utf-8")
+        db = ws / "m.db"
+        code, _out, err = self._cli(["mission", "create", "--name", "m",
+                                     "--workspace", str(ws), "--database", str(db),
+                                     "--manifest", str(mf)])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(db.exists())
 
 
 if __name__ == "__main__":

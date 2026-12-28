@@ -34,7 +34,7 @@ The deterministic suite does not need a model provider or a network:
 python -m pytest tests/mission -q -p no:cacheprovider --tb=short -rs
 ```
 
-After R5 engine stabilization it reports 455 passed and 2 skipped. Both skips
+After R5 engine stabilization it reports 448 passed, 2 skipped. Both skips
 are explicit opt-in guards that name themselves: `HOR_REAL_HERMES=1` runs the
 real Hermes integration and `HOR_INTEGRATION=1` runs the OMP integration.
 The v0.2.0 release run (430 tests, 428 passed, 1 skipped, 1 failed) is kept in
