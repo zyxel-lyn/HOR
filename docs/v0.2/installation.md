@@ -28,10 +28,18 @@ herompea doctor --database "$PWD/mission.db" --workspace "$PWD"
 python -m unittest discover -s tests -t .
 ```
 
-`python -m unittest discover -s tests -t .` on the v0.2.0 baseline reported 430
-tests, 428 passed, 1 skipped and 1 failed
-(`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`,
-which invokes `hermes -z` without an explicit model).
+The deterministic suite does not need a model provider or a network:
+
+```bash
+python -m pytest tests/mission -q -p no:cacheprovider --tb=short -rs
+```
+
+After R5 engine stabilization it reports 455 passed and 2 skipped. Both skips
+are explicit opt-in guards that name themselves: `HOR_REAL_HERMES=1` runs the
+real Hermes integration and `HOR_INTEGRATION=1` runs the OMP integration.
+The v0.2.0 release run (430 tests, 428 passed, 1 skipped, 1 failed) is kept in
+`docs/RELEASE_NOTES_v0.2.0.md`; the failure was that `hermes -z` call without an
+explicit model, and the deterministic variant now drives a fake executable.
 
 `herompea doctor` prints one line per check and exits 2 when any performed check
 fails. It checks that the `--database` path is absolute, that its parent

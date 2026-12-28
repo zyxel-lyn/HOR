@@ -26,3 +26,4 @@ instead, so nothing here is mistaken for a finished capability.
 - Deterministic fixtures prove the engine's logic, not OMP's judgement.
 - OMP can produce a wrong artifact content; the verification gate rejects it (this happened in a real pilot and was correctly refused).
 - A green suite is not proof that a spec is met: acceptance criteria are mapped to tests explicitly in each work package report.
+- Real Hermes and OMP integration are not part of the deterministic suite: they are opt-in (`HOR_REAL_HERMES=1`, `HOR_INTEGRATION=1`) and report themselves as NOT EXECUTED, never as a silent pass or skip.
