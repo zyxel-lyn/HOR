@@ -207,10 +207,13 @@ siklus, atau `instruction` kosong ditolak sebelum ada yang ditulis.
   dependency belum VERIFIED, SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` termasuk extended code seperti
   517, mission tidak lagi `RUNNING`; mission tetap `RUNNING`), dan kegagalan material (`BLOCKED`,
   exit 2; termasuk error SQLite lain seperti `no such table`, database readonly, atau disk I/O).
+  Klasifikasi SQLite yang sama berlaku untuk penulisan pasca-claim (dispatch marker, manifest
+  attempt, `record_identity`); error SQLite tanpa `sqlite_errorcode` hanya transient bila pesannya
+  menyebut database terkunci/busy.
   Mission `BLOCKED` dibuka kembali oleh owner lewat `mission reopen --mission-id <id> --reason <text>`,
   ditolak kecuali semua run in-flight berstatus `REARM_SAFE` atau `RESOLVED_BY_OWNER`;
   `mission submit` menyimpan workspace ke `tasks.artifact_dir`.
-- Test suite deterministik terakhir: 471 tes, 469 lulus, 2 skip (kedua skip bersifat opt-in dan
+- Test suite deterministik terakhir: 479 tes, 477 lulus, 2 skip (kedua skip bersifat opt-in dan
   melaporkan dirinya sendiri: `HOR_REAL_HERMES=1` untuk Hermes nyata, `HOR_INTEGRATION=1` untuk OMP).
 - Python 3.10 belum diuji secara runtime; Linux/macOS belum tervalidasi.
 - `herompea doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.

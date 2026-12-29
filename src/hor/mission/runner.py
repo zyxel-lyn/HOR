@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -37,19 +38,27 @@ from .recovery import BLOCKED, OWNER_DECIDES, RecoveryPlan, apply_recovery, plan
 ACCEPTANCE_DETERMINISTIC = "deterministic"
 ACCEPTANCE_SEMANTIC = "semantic"
 
+# R5-07B: a code-less SQLite error counts as contention only when the message
+# names the DATABASE as locked or busy. A bare substring is too loose: a schema
+# error such as "no such table: busy_tasks" must stay material.
+_SQLITE_TRANSIENT_MSG = re.compile(r"database (table |schema )?(is )?(locked|busy)",
+                                   re.IGNORECASE)
+
+
 def _sqlite_transient(exc: BaseException) -> bool:
-    """R5-07 (F5): only SQLITE_BUSY (5) / SQLITE_LOCKED (6) are transient.
+    """R5-07 (F5/F3): only SQLITE_BUSY (5) / SQLITE_LOCKED (6) are transient.
 
     Extended codes count by their primary code (``code & 0xFF``), e.g.
     SQLITE_BUSY_SNAPSHOT (517). Python >= 3.11 exposes ``sqlite_errorcode`` on
     errors from a real database; a manually built exception has no attribute, so
-    the message must name ``locked`` or ``busy`` to be treated as contention.
+    the message must name the database as locked or busy (``database is locked``,
+    ``database table is locked``, ``database is busy``) to be treated as
+    contention. ``no such table: busy_tasks`` is a material error, not contention.
     """
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
         return (int(code) & 0xFF) in (5, 6)
-    msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
+    return _SQLITE_TRANSIENT_MSG.search(str(exc)) is not None
 
 
 # A verification function receives (task_id, run_id, artifact_path) and returns
@@ -138,6 +147,40 @@ class MissionRunner:
         """Owner stop / emergency: never leaves an owned worker running."""
         if self._worker is not None:
             self._worker.cancel()
+
+    def _sqlite_loop_failure(self, res: "RunnerResult", tid: str, claim: "Claim",
+                             phase: str, exc: sqlite3.Error) -> None:
+        """R5-07B: classify a SQLite error in the dispatch -> identity writes.
+
+        The same rule as ``claim``: a transient lock/busy leaves the mission
+        RUNNING (the result ends BOUNDED), any other SQLite failure is material
+        and must persist BLOCKED so the CLI exits non-zero. The worker is
+        cancelled whenever one was spawned.
+        """
+        if self._worker is not None:
+            try:
+                self._worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            self._worker = None
+        if _sqlite_transient(exc):
+            res.reason = res.reason or f"{phase} {tid} tertunda (database): {exc}"
+            res.notes.append(f"sqlite transient {tid}: {exc}")
+            return
+        reason = f"{phase} {tid} gagal: {type(exc).__name__}: {exc}"
+        res.status = "BLOCKED"
+        res.reason = reason
+        res.material_failure = True
+        # Best effort: record the failure on the run before giving up. A broken
+        # (e.g. readonly) database refuses this too; that never changes the
+        # material outcome above.
+        try:
+            self.store.mark_run_facts(
+                claim.run_id, claim.fencing_token,
+                RunFacts(exit_code=None, agent_end=False, final_stop_reason=None,
+                         error=reason))
+        except Exception as e:  # noqa: BLE001
+            res.notes.append(f"mark_run_facts {tid} gagal: {e}")
 
     # ---------------------------------------------------------------- run
     def run(self, mission_id: str, max_tasks: int = 5, deadline_s: int = 900,
@@ -265,7 +308,11 @@ class MissionRunner:
                 self._log(res, tid, "READY", "CLAIMED")
 
                 # 2. durable dispatch marker BEFORE spawn (no duplicate dispatch)
-                self.store.mark_dispatch_attempted(claim.run_id, claim.fencing_token)
+                try:
+                    self.store.mark_dispatch_attempted(claim.run_id, claim.fencing_token)
+                except sqlite3.Error as e:
+                    self._sqlite_loop_failure(res, tid, claim, "dispatch", e)
+                    break
 
                 # 3. launch an owned worker; a spawn failure must be reconciled
                 row = self.store.get_task(tid)
@@ -284,7 +331,11 @@ class MissionRunner:
                     default_artifact = str(Path(self.workspace) / f"{tid}.txt")
                     self.register_artifact(tid, default_artifact,
                                            expected_content=row["expected_content"] or None)
-                self._persist_manifest(claim)
+                try:
+                    self._persist_manifest(claim)
+                except sqlite3.Error as e:
+                    self._sqlite_loop_failure(res, tid, claim, "manifest", e)
+                    break
                 try:
                     live = self.adapter.spawn(req)
                 except Exception as e:  # noqa: BLE001
@@ -308,6 +359,12 @@ class MissionRunner:
                     self.store.record_identity(claim.run_id, claim.fencing_token,
                                                live.pid, live.created_ms)
                     self._log(res, tid, "DISPATCHED", "RUNNING")
+                except sqlite3.Error as e:
+                    # R5-07B: sqlite3.Error BEFORE the generic handler; a
+                    # material error here used to fall through to reconcile()
+                    # and end as BOUNDED with exit 0.
+                    self._sqlite_loop_failure(res, tid, claim, "identity", e)
+                    break
                 except Exception as e:  # noqa: BLE001
                     live.cancel()
                     self._worker = None
@@ -387,7 +444,7 @@ class MissionRunner:
             # success), so the failure is persisted as BLOCKED with its reason;
             # recovery stays an explicit owner decision (BLOCKED -> RUNNING).
             res.status = "BLOCKED"
-            res.reason = res.reason or "claim ditolak secara material"
+            res.reason = res.reason or "penolakan material"
             try:
                 self.store.mission_to(mission_id, MissionState.BLOCKED, "runner",
                                       res.reason[:500])

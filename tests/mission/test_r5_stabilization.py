@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hor.adapters.base import ProcessGone  # noqa: E402
 from hor.cli import CliError, _validate_tasks, main  # noqa: E402
-from hor.mission.runner import MissionRunner  # noqa: E402
+from hor.mission.runner import MissionRunner, _sqlite_transient  # noqa: E402
 from hor.mission.states import GuardError, MissionState  # noqa: E402
 from hor.mission.store import (BudgetExhausted, ClaimContention, MissionStore,  # noqa: E402
                                RunFacts, StoreError)
@@ -701,6 +701,166 @@ class PostAudit2Tests(TxnBase):
         self.assertEqual(code, 2)
         self.assertNotIn("Traceback", err)
         self.assertIn("GuardError", err)
+
+
+class _FakeLive:
+    """Minimal in-process worker stand-in for the identity stage."""
+
+    def __init__(self, pid=434343, created_ms=1797696267459):
+        self.run_id = None
+        self.pid = pid
+        self.created_ms = created_ms
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class _SpawningAdapter:
+    """Spawns an in-process stand-in; enough to reach record_identity."""
+    kind = WorkerKind.OMP
+
+    def __init__(self):
+        self.live = None
+
+    def spawn(self, req):
+        self.live = _FakeLive()
+        self.live.run_id = req.run_id
+        return self.live
+
+    def parse(self, *a, **kw):
+        raise AssertionError("parse tidak boleh dipanggil")
+
+
+class PostAudit3Tests(TxnBase):
+    """R5-07B: audit #3 corrections (F1 SQLite classification on the
+    dispatch->identity writes, F3 explicit database locked/busy fallback)."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _running(self, tid="A"):
+        mid = self.store.create_mission("p3", self.tmp)
+        self.store.add_task(mid, tid, tid, f"kerjakan {tid}", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        return mid
+
+    def _run_failing(self, method, exc):
+        mid = self._running()
+        adapter = _SpawningAdapter()
+        with mock.patch.object(MissionStore, method, side_effect=exc):
+            r = MissionRunner(self.store, adapter, self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        return res, mid, adapter
+
+    # ---------------------------------------------------------------- F1
+    def test_record_identity_readonly_is_material_blocked(self):
+        res, mid, adapter = self._run_failing(
+            "record_identity", sqlite3.OperationalError("attempt to write a readonly database"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertIn("OperationalError", res.reason)
+        self.assertIn("attempt to write a readonly database", res.reason)
+        self.assertTrue(adapter.live.cancelled, "worker harus dibatalkan")
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_record_identity_material_cli_exits_2(self):
+        ws = Path(tempfile.mkdtemp(prefix="f1cli_"))
+        db = ws / "m.db"
+        code, out, _err = self._cli(["mission", "create", "--name", "m", "--workspace",
+                                     str(ws), "--database", str(db), "--json"])
+        self.assertEqual(code, 0)
+        mid = json.loads(out)["mission_id"]
+        st = MissionStore(db)
+        st.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        st.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        st.close()
+        live = _FakeLive()
+        with mock.patch("hor.adapters.omp.find_omp", return_value=["omp"]), \
+             mock.patch("hor.adapters.omp.OmpAdapter.spawn", return_value=live), \
+             mock.patch.object(MissionStore, "record_identity",
+                               side_effect=sqlite3.OperationalError(
+                                   "attempt to write a readonly database")):
+            code, _out, err = self._cli(["mission", "start", "--mission-id", mid,
+                                         "--database", str(db), "--max-tasks", "1"])
+        self.assertEqual(code, 2, err)
+        self.assertTrue(live.cancelled, "worker harus dibatalkan")
+        con = sqlite3.connect(db)
+        status = con.execute("SELECT status FROM missions WHERE mission_id=?",
+                             (mid,)).fetchone()[0]
+        con.close()
+        self.assertEqual(status, "BLOCKED")
+
+    def test_mark_dispatch_attempted_disk_io_is_material_blocked(self):
+        res, mid, adapter = self._run_failing(
+            "mark_dispatch_attempted", sqlite3.OperationalError("disk I/O error"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertIn("OperationalError", res.reason)
+        self.assertIn("disk I/O error", res.reason)
+        self.assertIsNone(adapter.live, "worker tidak boleh di-spawn sesudah marker gagal")
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_persist_manifest_sqlite_error_is_material_blocked(self):
+        mid = self._running()
+        adapter = _SpawningAdapter()
+        with mock.patch.object(MissionRunner, "_persist_manifest",
+                               side_effect=sqlite3.OperationalError("disk I/O error")):
+            r = MissionRunner(self.store, adapter, self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertIn("OperationalError", res.reason)
+        self.assertIsNone(adapter.live)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_record_identity_locked_stays_bounded(self):
+        res, mid, adapter = self._run_failing(
+            "record_identity", sqlite3.OperationalError("database is locked"))
+        self.assertEqual(res.status, "BOUNDED")
+        self.assertFalse(res.material_failure)
+        self.assertTrue(any("sqlite transient" in n for n in res.notes), res.notes)
+        self.assertTrue(adapter.live.cancelled, "worker harus dibatalkan")
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+
+    def test_material_failure_survives_mark_run_facts_failure(self):
+        mid = self._running()
+        adapter = _SpawningAdapter()
+        with mock.patch.object(MissionStore, "record_identity",
+                               side_effect=sqlite3.OperationalError("disk I/O error")), \
+             mock.patch.object(MissionStore, "mark_run_facts",
+                               side_effect=sqlite3.OperationalError(
+                                   "attempt to write a readonly database")):
+            r = MissionRunner(self.store, adapter, self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertTrue(any("mark_run_facts" in n for n in res.notes), res.notes)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    # ---------------------------------------------------------------- F3
+    def test_fallback_requires_database_lock_or_busy(self):
+        self.assertFalse(_sqlite_transient(
+            sqlite3.OperationalError("no such table: busy_tasks")))
+        self.assertTrue(_sqlite_transient(
+            sqlite3.OperationalError("database is locked")))
+        self.assertTrue(_sqlite_transient(
+            sqlite3.OperationalError("database table is locked")))
+        self.assertTrue(_sqlite_transient(
+            sqlite3.OperationalError("database is busy")))
+
+    def test_no_such_table_busy_tasks_is_material_through_runner(self):
+        res, mid, adapter = self._run_failing(
+            "claim", sqlite3.OperationalError("no such table: busy_tasks"))
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
 
 
 if __name__ == "__main__":

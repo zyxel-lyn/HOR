@@ -33,9 +33,14 @@ task not in a claimable state, mission no longer RUNNING, or SQLite
 `SQLITE_BUSY_SNAPSHOT` (517)) leaves the mission `RUNNING`; a material refusal
 (retries exhausted, a legacy non-integer budget row, or any other SQLite error
 such as `no such table`, `attempt to write a readonly database` or
-`disk I/O error`) persists the mission as `BLOCKED` and exits 2. A SQLite error
-without `sqlite_errorcode` counts as transient only when its message says
-`locked` or `busy`.
+`disk I/O error`) persists the mission as `BLOCKED` and exits 2. The same
+SQLite classification applies to every write the runner makes after the claim:
+the dispatch marker, the attempt manifest, and the worker identity record
+(`record_identity`) — a material error there also cancels the worker, persists
+the mission as `BLOCKED`, and exits 2. A SQLite error without
+`sqlite_errorcode` counts as transient only when its message names the database
+as locked or busy (`database is locked`, `database table is locked`,
+`database is busy`); `no such table: busy_tasks` is material.
 
 `BLOCKED` is a holding state, not a dead end: the owner reopens it with
 `mission reopen --mission-id <id> --reason <text>`, which records a
