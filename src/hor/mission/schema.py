@@ -197,6 +197,66 @@ BEGIN UPDATE tasks SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE t
 """
 
 
+_DOC_HEADER = (
+    "-- HOR v0.2 persistent mission store (SQLite)\n"
+    "-- GENERATED from src/hor/mission/schema.py (schema_version {version}). Do not edit by hand.\n"
+    "-- Review artifact for docs; the code is the single source of truth.\n"
+    "PRAGMA foreign_keys = ON;\n"
+)
+
+
+def _split_statements(script: str) -> list[str]:
+    """Split a DDL script into complete statements, SQLite-aware (no regex)."""
+    out: list[str] = []
+    buf: list[str] = []
+    for line in script.splitlines():
+        if not buf and (not line.strip() or line.lstrip().startswith("--")):
+            continue
+        buf.append(line)
+        candidate = "\n".join(buf)
+        if candidate.rstrip().endswith(";") and sqlite3.complete_statement(candidate):
+            out.append(candidate.strip())
+            buf = []
+    if buf:
+        raise sqlite3.OperationalError(f"incomplete DDL statement: {buf[0]!r}")
+    return out
+
+
+def _statement_kind(statement: str) -> str:
+    words = statement.split()[:3]
+    if words and words[0].upper() == "PRAGMA":
+        return "pragma"
+    keyword = words[1].upper() if len(words) > 1 else ""
+    if keyword == "TABLE":
+        return "table"
+    if keyword == "INDEX" or (keyword == "UNIQUE" and words[2].upper() == "INDEX"):
+        return "index"
+    if keyword == "TRIGGER":
+        return "trigger"
+    raise ValueError(f"unknown DDL statement: {statement.splitlines()[0]!r}")
+
+
+def render_ddl() -> str:
+    """The full schema as executable SQL: tables, then indexes, then triggers.
+
+    Built from the same _BASE/_TRIGGERS strings the runtime applies, so the
+    review document ``docs/architecture/schema-v0.2.sql`` cannot drift from
+    the code and the SQL literals are not duplicated anywhere.
+    """
+    statements = _split_statements(_BASE) + _split_statements(_TRIGGERS)
+    order = ("table", "index", "trigger")
+    kinds = [_statement_kind(s) for s in statements]
+    unknown = sorted({k for k in kinds} - set(order))
+    if unknown:
+        raise ValueError(f"DDL statements of unrenderable kind: {unknown}")
+    body = "\n\n".join(
+        statement
+        for kind in order
+        for statement in statements
+        if _statement_kind(statement) == kind)
+    return _DOC_HEADER.format(version=SCHEMA_VERSION) + "\n" + body + "\n"
+
+
 _TABLE_ORDER = ("missions", "tasks", "runs", "leases", "fencing_counters", "evidence",
                 "verifications", "delivery_receipts", "events", "resource_locks")
 

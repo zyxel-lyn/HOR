@@ -86,6 +86,43 @@ class StoreError(RuntimeError):
     """Raised for store-level contract violations."""
 
 
+class BudgetExhausted(StoreError):
+    """A bounded stop, not a failure: invocation budget or mission deadline.
+
+    The runner treats this as the legitimate end of a bounded invocation
+    (BOUNDED, exit 0), unlike every other claim refusal which is material.
+    """
+
+
+class ClaimContention(StoreError):
+    """R5-01: a transient refusal, not a defect and not a failure.
+
+    Another actor holds the task (lease, resource lock) or has moved it on
+    concurrently (status changed, dependency not yet verified). The mission
+    stays RUNNING and the work is retried on the next bounded invocation; the
+    task is never marked failed and the mission is never parked in BLOCKED.
+    """
+
+
+_SQLITE_INT_MAX = 9223372036854775807
+
+
+def _check_max_attempts(task_id: str, value) -> int:
+    """R5-01: positive integer is the contract. Booleans, decimals, null,
+    objects, arrays, numeric strings and values beyond SQLite capacity are
+    rejected with StoreError so no caller path can persist them."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StoreError(
+            f"max_attempts {task_id} harus integer positif, bukan "
+            f"{type(value).__name__}")
+    if value <= 0:
+        raise StoreError(f"max_attempts {task_id} harus positif (diberi {value})")
+    if value > _SQLITE_INT_MAX:
+        raise StoreError(
+            f"max_attempts {task_id} melebihi kapasitas penyimpanan SQLite")
+    return value
+
+
 @dataclass(frozen=True)
 class Claim:
     task_id: str
@@ -127,6 +164,7 @@ class MissionStore:
         self._con = sqlite3.connect(self.path, timeout=busy_timeout_ms / 1000,
                                    isolation_level=None)  # explicit transactions
         self._con.row_factory = sqlite3.Row
+        self._savepoint_n = 0
         c = self._con
         c.execute("PRAGMA foreign_keys = ON")
         c.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
@@ -146,7 +184,27 @@ class MissionStore:
 
     @contextmanager
     def immediate(self) -> Iterator[sqlite3.Connection]:
-        """BEGIN IMMEDIATE ... COMMIT, rollback on any error."""
+        """BEGIN IMMEDIATE ... COMMIT, rollback on any error.
+
+        R5-01: nesting-safe. A call made while a transaction is already open
+        uses a SAVEPOINT instead of issuing a second BEGIN, so a method that
+        owns a transaction can be composed into a larger atomic unit without
+        ``cannot start a transaction within a transaction`` and without the
+        inner scope committing or rolling back the outer one.
+        """
+        if self._con.in_transaction:
+            self._savepoint_n += 1
+            name = f"sp_{self._savepoint_n}"
+            self._con.execute(f"SAVEPOINT {name}")
+            try:
+                yield self._con
+            except BaseException:
+                self._con.execute(f"ROLLBACK TO {name}")
+                self._con.execute(f"RELEASE {name}")
+                raise
+            else:
+                self._con.execute(f"RELEASE {name}")
+            return
         self._con.execute("BEGIN IMMEDIATE")
         try:
             yield self._con
@@ -175,6 +233,16 @@ class MissionStore:
              getattr(frm, "value", frm), getattr(to, "value", to), actor, detail))
 
     # ------------------------------------------------------------- mission
+    def _insert_mission(self, mid: str, name: str, workspace: str,
+                        deadline_at: str | None, max_tasks: int | None) -> None:
+        self._con.execute(
+            "INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at,"
+            "deadline_at,max_tasks) VALUES (?,?,?,?,?,?,?,?)",
+            (mid, name, workspace, MissionState.PENDING.value, utcnow(), utcnow(),
+             deadline_at, max_tasks))
+        self._event("mission_created", "runner", mission_id=mid,
+                    to=MissionState.PENDING, detail=name)
+
     def create_mission(self, name: str, workspace: str,
                        deadline_at: str | None = None, max_tasks: int | None = None) -> str:
         """Create a mission (HOR-013).
@@ -188,13 +256,33 @@ class MissionStore:
             raise ValueError(f"max_tasks tidak boleh negatif: {max_tasks}")
         mid = str(uuid.uuid4())
         with self.immediate():
-            self._con.execute(
-                "INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at,"
-                "deadline_at,max_tasks) VALUES (?,?,?,?,?,?,?,?)",
-                (mid, name, workspace, MissionState.PENDING.value, utcnow(), utcnow(),
-                 deadline_at, max_tasks))
-            self._event("mission_created", "runner", mission_id=mid,
-                        to=MissionState.PENDING, detail=name)
+            self._insert_mission(mid, name, workspace, deadline_at, max_tasks)
+        return mid
+
+    def create_mission_with_tasks(self, name: str, workspace: str, tasks: list[dict],
+                                  deadline_at: str | None = None,
+                                  max_tasks: int | None = None) -> str:
+        """R5-01: create a mission and all of its tasks atomically.
+
+        One outer transaction (``immediate()``) owns the whole batch; each
+        ``add_task`` runs as a nested scope (SAVEPOINT). A task that fails
+        validation therefore rolls back the whole unit: no mission and no
+        earlier task is persisted.
+        """
+        if max_tasks is not None and max_tasks < 0:
+            raise ValueError(f"max_tasks tidak boleh negatif: {max_tasks}")
+        mid = str(uuid.uuid4())
+        with self.immediate():
+            self._insert_mission(mid, name, workspace, deadline_at, max_tasks)
+            for i, task in enumerate(tasks):
+                self.add_task(
+                    mid, task["task_id"], task.get("title") or task["task_id"],
+                    task["instruction"], deps=task.get("deps") or [],
+                    manifest_pos=task.get("manifest_pos", i),
+                    max_attempts=task.get("max_attempts", 2),
+                    expected_content=task.get("expected_content"),
+                    inspection_required=task.get("inspection_required", False),
+                    artifact_dir=task.get("artifact_dir"))
         return mid
 
     def get_mission(self, mission_id: str) -> sqlite3.Row:
@@ -270,6 +358,12 @@ class MissionStore:
             missing = [d for d in (deps or []) if d not in known]
             if missing:
                 raise StoreError(f"dependency tidak ada dalam mission: {missing}")
+            # R5-01: the store is the last line of defence, not only the CLI.
+            _check_max_attempts(task_id, max_attempts)
+            if not isinstance(inspection_required, bool):
+                raise StoreError(
+                    f"inspection_required {task_id} harus boolean, bukan "
+                    f"{type(inspection_required).__name__}")
             self._con.execute(
                 "INSERT INTO tasks (task_id,mission_id,title,instruction,deps,status,"
                 "priority,manifest_pos,assigned_agent,resource_key,max_attempts,retry_policy,"
@@ -378,36 +472,44 @@ class MissionStore:
         with self.immediate():
             t = self.get_task(task_id)
             if TaskState(t["status"]) not in (TaskState.PENDING, TaskState.READY):
-                raise StoreError(f"task tidak dapat diklaim: status {t['status']}")
+                raise ClaimContention(f"task tidak dapat diklaim: status {t['status']}")
             m = self.get_mission(t["mission_id"])
             if MissionState(m["status"]) is not MissionState.RUNNING:
-                raise StoreError(f"mission tidak RUNNING: {m['status']}")
+                # R5-01 (audit #1): the mission moved on underneath this
+                # invocation (paused, stopped, blocked by another actor). That is
+                # contention, not a defect of the task: the runner must leave the
+                # mission exactly as it is instead of parking it in BLOCKED.
+                raise ClaimContention(f"mission tidak RUNNING: {m['status']}")
             if m["deadline_at"] and _parse_ts(m["deadline_at"]) <= datetime.now(timezone.utc):
-                raise StoreError(f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
+                raise BudgetExhausted(
+                    f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
             # HOR-013: max_tasks is an invocation-scoped budget. NULL = unlimited,
             # 0 = no work at all; every attempt (retries included) counts.
             if m["max_tasks"] is not None and (
                     m["max_tasks"] == 0 or m["tasks_done"] >= m["max_tasks"]):
-                raise StoreError(
+                raise BudgetExhausted(
                     f"anggaran mission habis: {m['tasks_done']}/{m['max_tasks']} task diproses")
+            # R5-01: a legacy database may still hold a non-integer budget. Refuse
+            # the claim in a controlled way instead of raising TypeError later.
+            _check_max_attempts(task_id, t["max_attempts"])
             if t["attempts"] >= t["max_attempts"]:
                 raise StoreError(
                     f"task {task_id}: percobaan habis ({t['attempts']}/{t['max_attempts']})")
             live = self._con.execute(
                 "SELECT task_id, expires_at FROM leases WHERE task_id=?", (task_id,)).fetchone()
             if live:
-                raise StoreError(f"task masih di-lease sampai {live['expires_at']}")
+                raise ClaimContention(f"task masih di-lease sampai {live['expires_at']}")
             # Dependencies must be VERIFIED.
             deps = json.loads(t["deps"] or "[]")
             for d in deps:
                 dr = self._con.execute("SELECT status FROM tasks WHERE task_id=?", (d,)).fetchone()
                 if dr is None or TaskState(dr["status"]) is not TaskState.VERIFIED:
-                    raise StoreError(f"dependency {d} belum VERIFIED ({dr['status'] if dr else 'hilang'})")
+                    raise ClaimContention(f"dependency {d} belum VERIFIED ({dr['status'] if dr else 'hilang'})")
             if t["resource_key"]:
                 held = self._con.execute("SELECT task_id FROM resource_locks WHERE resource_key=?",
                                         (t["resource_key"],)).fetchone()
                 if held:
-                    raise StoreError(f"resource {t['resource_key']} dikunci oleh {held['task_id']}")
+                    raise ClaimContention(f"resource {t['resource_key']} dikunci oleh {held['task_id']}")
 
             attempt = t["attempts"] + 1
             token = self._next_fencing_token(task_id)
@@ -727,6 +829,35 @@ class MissionStore:
                            f"outcome {outcome.value}: tidak diulang otomatis", finished_at=utcnow())
             return TaskState.BLOCKED.value
 
+    def requeue_transient(self, run_id: str) -> str:
+        """R5-07C: return a transiently failed, identity-less run to the queue.
+
+        Used inside the caller's transaction right after :meth:`mark_run_facts`
+        closed the run for a transient post-claim failure. Only a run that never
+        recorded a worker identity may be returned; the task goes back to READY
+        and the claim does not consume the retry budget.
+        """
+        with self.immediate():
+            r = self.get_run(run_id)
+            if r["status"] != EXITED:
+                raise StoreError(f"run {run_id} belum EXITED: status {r['status']}")
+            if r["worker_pid"] is not None:
+                raise StoreError(
+                    f"run {run_id} punya identitas worker: tidak di-requeue otomatis")
+            task_id = r["task_id"]
+            t = self.get_task(task_id)
+            if TaskState(t["status"]) is not TaskState.BLOCKED:
+                raise StoreError(
+                    f"task {task_id} berstatus {t['status']}: tidak dapat dikembalikan ke antrean")
+            self._set_task(task_id, TaskState.READY, "runner",
+                           "transient: task dikembalikan ke antrean")
+            self._con.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE task_id=?",
+                              (task_id,))
+            self._con.execute(
+                "UPDATE missions SET tasks_done=MAX(tasks_done-1,0), updated_at=? WHERE mission_id=?",
+                (utcnow(), r["mission_id"]))
+            return TaskState.READY.value
+
     def verify_and_attach(self, task_id: str, run_id: str, token: int,
                           verification: dict) -> str:
         """Guarded verification: the ONLY method that may set VERIFIED.
@@ -809,6 +940,91 @@ class MissionStore:
             return TaskState.VERIFIED.value
 
     # -------------------------------------------------- owner resolution
+    def reopen_mission(self, mission_id: str, reason: str, actor: str = "owner") -> str:
+        """R5-01 (audit #2): the owner's way out of BLOCKED.
+
+        A mission parked in BLOCKED by a material refusal had no recovery path:
+        start/resume refuse it, pause is not a legal transition and resolve_task
+        only touches a task row. This explicit, reasoned owner action moves
+        BLOCKED -> RUNNING. It refuses while the recovery plan of the mission
+        holds any verdict other than REARM_SAFE or RESOLVED_BY_OWNER: OWNER_DECIDES
+        (worker confirmed alive), FACTS_UNKNOWN (worker identity or status cannot
+        be established) and BLOCKED for a run that recorded a worker identity.
+        R5-07C: a run still DISPATCHED with worker_pid IS NULL has no identified
+        worker; the owner reopen closes it as ABORTED, releases its lease and
+        returns the task to READY. It never stops a worker and never changes
+        ownership itself.
+        """
+        if not reason or not reason.strip():
+            raise StoreError("pembukaan kembali mission butuh alasan eksplisit")
+        if actor not in OWNER_ACTORS:
+            raise StoreError(f"aktor {actor!r} tidak diizinkan (owner: {sorted(OWNER_ACTORS)})")
+        with self.immediate():
+            m = self.get_mission(mission_id)
+            cur = MissionState(m["status"])
+            if cur is not MissionState.BLOCKED:
+                raise StoreError(
+                    f"mission {cur.value}: hanya BLOCKED yang dapat dibuka kembali oleh owner")
+            from .recovery import (BLOCKED as _PLAN_BLOCKED, REARM_SAFE,
+                                   RESOLVED_BY_OWNER, plan_recovery)
+            plan = plan_recovery(self._con, mission_id)
+            unsafe = [v for v in plan.verdicts
+                      if v.verdict not in (REARM_SAFE, RESOLVED_BY_OWNER)]
+            # R5-07C: a run DISPATCHED with worker_pid IS NULL has no identified
+            # worker. The owner may reopen the mission past it: the run is closed
+            # as ABORTED, its lease released, and the task returned to READY for
+            # the next attempt. No worker is stopped and ownership is untouched.
+            escapable, blocked = [], []
+            for v in unsafe:
+                r = self._con.execute(
+                    "SELECT status, worker_pid FROM runs WHERE run_id=?",
+                    (v.run_id,)).fetchone()
+                if (v.verdict == _PLAN_BLOCKED and r is not None
+                        and r["status"] == "DISPATCHED" and r["worker_pid"] is None):
+                    escapable.append(v)
+                else:
+                    blocked.append(v)
+            if blocked:
+                raise StoreError(
+                    "reopen ditolak: run belum aman untuk dilanjutkan: "
+                    + ", ".join(
+                        f"task {v.task_id} run {v.run_id} verdict {v.verdict}"
+                        + (f" pid {v.worker_pid}" if v.worker_pid is not None else "")
+                        for v in blocked))
+            for v in escapable:
+                r = self.get_run(v.run_id)
+                task_id = r["task_id"]
+                attempt = r["attempt"]
+                self._con.execute(
+                    "UPDATE runs SET status='ABORTED', outcome='ABORTED', attempt_original=attempt, "
+                    "attempt=-(attempt * 1000 + (SELECT COUNT(*) FROM runs WHERE task_id=? "
+                    "AND status='ABORTED')), error=?, finished_at=? WHERE run_id=?",
+                    (task_id, "reopen: dispatch tanpa identitas worker di-abat owner",
+                     utcnow(), v.run_id))
+                self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
+                self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
+                self._con.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE task_id=?",
+                                  (task_id,))
+                self._con.execute(
+                    "UPDATE missions SET tasks_done=MAX(tasks_done-1,0), updated_at=? "
+                    "WHERE mission_id=?", (utcnow(), mission_id))
+                tstate = TaskState(self.get_task(task_id)["status"])
+                detail = f"reopen: run {v.run_id[:8]} di-abat (tanpa identitas worker)"
+                if tstate is TaskState.CLAIMED:
+                    self._set_task(task_id, TaskState.READY, actor, detail)
+                elif tstate is TaskState.DISPATCHED:
+                    self._set_task(task_id, TaskState.BLOCKED, actor, detail)
+                    self._set_task(task_id, TaskState.READY, actor, detail)
+                elif tstate not in (TaskState.PENDING, TaskState.READY):
+                    raise StoreError(
+                        f"task {task_id} berstatus {tstate.value}: reopen ditolak")
+            mission(cur, MissionState.RUNNING)  # legal table
+            self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
+                              (MissionState.RUNNING.value, utcnow(), mission_id))
+            self._event("resolution", actor, mission_id=mission_id, frm=cur,
+                        to=MissionState.RUNNING, detail="reopen: " + reason)
+            return MissionState.RUNNING.value
+
     def resolve_task(self, mission_id: str, task_id: str, run_id: str,
                      decision: str, reason: str, actor: str = "owner") -> str:
         """Owner adjudication of one EXITED run: rearm, cancel or accept-partial.

@@ -196,12 +196,30 @@ siklus, atau `instruction` kosong ditolak sebelum ada yang ditulis.
 ## Keterbatasan yang perlu diketahui
 
 - Release stabil tetap **v0.2.0**; dokumentasi `main` lebih baru daripada rilis.
-- Defect engine `max_attempts` belum diperbaiki: nilai non-numerik (mis. `"banana"`) membuat mission
-  tetap `RUNNING` tanpa run tercatat, dan `mission start` melaporkan `BOUNDED` dengan exit 0.
-- `mission create --manifest` mengabaikan `inspection_required`; hanya `mission submit` yang
-  menyetelnya.
-- Test suite terakhir: 430 tes, 428 lulus, 1 gagal, 1 skip (kegagalan itu bergantung pada
-  konfigurasi model default Hermes).
+- `max_attempts` wajib integer positif. Nilai lain (mis. `"banana"`, desimal, boolean, `null`)
+  ditolak dengan exit 1 sebelum mission atau task ditulis. Baris lama di database yang masih
+  menyimpan nilai non-integer ditolak secara terkontrol saat claim (exit 2) dan mission ditandai
+  `BLOCKED`; pemulihan lewat keputusan owner (`mission reopen`). Nilai tidak pernah diganti default.
+- `mission create --manifest` sekarang menyimpan `inspection_required` (boolean) ke task. Policy
+  persisten itu menjadi dasar gate inspeksi: manifest yang hilang, rusak, atau berbeda tidak dapat
+  menurunkan kewajiban inspeksi, dan evidence harus milik mission serta run yang sama.
+- Penolakan claim dibedakan: batas terjadwal (`BOUNDED`, exit 0), contention sementara (lease,
+  dependency belum VERIFIED, SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` termasuk extended code seperti
+  517, mission tidak lagi `RUNNING`; mission tetap `RUNNING`), dan kegagalan material (`BLOCKED`,
+  exit 2; termasuk error SQLite lain seperti `no such table`, database readonly, atau disk I/O).
+  Klasifikasi SQLite yang sama berlaku untuk penulisan pasca-claim (dispatch marker,
+  `record_identity`); manifest attempt adalah file JSON di disk dan tidak menyentuh SQLite. Error
+  store non-SQLite pada `record_identity` juga material; error SQLite tanpa `sqlite_errorcode` hanya
+  transient bila pesannya menyebut database terkunci/busy (`database is locked`,
+  `database table is locked`, `database is busy`; `no such table: busy_tasks` material). Error
+  transient pasca-claim mencatat fakta run secara best effort dan mengembalikan task ke antrean
+  (`RUNNING`, `BOUNDED`, exit 0).
+  Mission `BLOCKED` dibuka kembali oleh owner lewat `mission reopen --mission-id <id> --reason <text>`,
+  ditolak kecuali semua run in-flight berstatus `REARM_SAFE` atau `RESOLVED_BY_OWNER` — kecuali run
+  yang masih `DISPATCHED` tanpa `worker_pid`, yang ditutup sebagai `ABORTED` dan task kembali `READY`;
+  `mission submit` menyimpan workspace ke `tasks.artifact_dir`.
+- Test suite deterministik terakhir: 484 tes, 482 lulus, 2 skip (kedua skip bersifat opt-in dan
+  melaporkan dirinya sendiri: `HOR_REAL_HERMES=1` untuk Hermes nyata, `HOR_INTEGRATION=1` untuk OMP).
 - Python 3.10 belum diuji secara runtime; Linux/macOS belum tervalidasi.
 - `herompea doctor` bukan verifikasi bahwa OMP/Hermes/REA benar-benar dapat dieksekusi.
 - Badge Python menunjukkan persyaratan versi paket, bukan kompatibilitas runtime yang telah teruji.

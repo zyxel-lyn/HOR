@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Fixed
+- `max_attempts` is validated as a positive integer before a mission or task is
+  written. Booleans, decimals, `null`, objects, arrays and out-of-range values
+  are refused with exit 1, so a mission can no longer be left `RUNNING` by a
+  value that makes `claim()` raise `TypeError` while `mission start` reports
+  `BOUNDED` and exits 0. A legacy row that still holds a non-integer value is
+  refused in a controlled way at claim time: the mission is persisted as
+  `BLOCKED` with its reason and the CLI exits 2; recovery stays an owner
+  decision (`mission reopen`). Values are never replaced with a default.
+- `mission create --manifest` stores `inspection_required`. The persisted task
+  policy is the base gate for required inspections, so a missing, corrupt or
+  disagreeing manifest cannot lower it, and inspection evidence must belong to
+  the same mission.
+- Claim refusals are classified: bounded stop (`BudgetExhausted` -> `BOUNDED`,
+  exit 0), transient contention (`ClaimContention` -> mission stays `RUNNING`),
+  material failure (persisted `BLOCKED`, exit 2).
+- `immediate()` is nesting-safe through SQLite savepoints; a failing task
+  addition no longer leaves a partial mission behind.
+
 ### Changed
 - Project identity renamed from HOR to Herompea. The public name, repository
   URL, Python distribution name and primary console script are now `herompea`.

@@ -10,6 +10,34 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = ROOT / "docs" / "architecture" / "schema-v0.2.sql"
+sys.path.insert(0, str(ROOT / "src"))
+
+from hor.mission.schema import (  # noqa: E402
+    SCHEMA_VERSION,
+    _split_statements,
+    _statement_kind,
+    apply_schema,
+    render_ddl,
+)
+
+
+def _shape(con):
+    """tables -> columns, indexes and triggers: what a schema object graph is."""
+    tables = {}
+    for (name,) in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+        tables[name] = [
+            (r[1], r[2].upper(), r[3], r[4], r[5])
+            for r in con.execute(f"PRAGMA table_info({name})")]
+    indexes = sorted(
+        (name, tbl, sql) for name, tbl, sql in con.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' "
+            "AND name NOT LIKE 'sqlite_%'"))
+    triggers = sorted(
+        (name, tbl, sql) for name, tbl, sql in con.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger'"))
+    return {"tables": tables, "indexes": indexes, "triggers": triggers}
 
 LEASE = ("INSERT INTO leases (task_id,run_id,owner_pid,owner_created_epoch_ms,"
          "fencing_token,acquired_at,heartbeat_at,expires_at) VALUES (?,?,?,?,?,?,?,?)")
@@ -166,6 +194,47 @@ class DeliveryTests(SchemaBase):
         """HOR-007: delivery outcome can be unknown, not just pending/delivered."""
         self.con.execute(RECEIPT, ("d3", "m1", "alert", "k3", "unknown", 1, "now"))
         self.assertEqual(self.con.execute("SELECT status FROM delivery_receipts").fetchone()[0], "unknown")
+
+
+class DocParityTests(unittest.TestCase):
+    """docs/architecture/schema-v0.2.sql must be render_ddl() byte for byte."""
+
+    def test_doc_matches_renderer(self):
+        raw = SCHEMA.read_bytes()
+        rendered = render_ddl().encode("utf-8")
+        # R5 fix: the generated doc must match the renderer regardless of the
+        # checkout's line-ending normalization (core.autocrlf on Windows would
+        # otherwise leave CRLF in the working tree while the renderer emits LF).
+        self.assertEqual(raw.splitlines(), rendered.splitlines(),
+                         "docs/architecture/schema-v0.2.sql drifted from "
+                         "hor.mission.schema.render_ddl(); regenerate it, do not edit by hand")
+        self.assertNotIn(b"\r\n", raw)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+
+    def test_doc_header_is_generated_marker(self):
+        head = SCHEMA.read_text(encoding="utf-8").splitlines()[1]
+        self.assertIn("GENERATED from src/hor/mission/schema.py", head)
+        self.assertIn(f"schema_version {SCHEMA_VERSION}", head)
+        self.assertIn("Do not edit by hand", head)
+
+    def test_doc_is_executable_and_matches_runtime_schema(self):
+        """Apply the doc alone to a fresh DB; compare with the normal bootstrap."""
+        from_doc = sqlite3.connect(":memory:")
+        from_runtime = sqlite3.connect(":memory:")
+        try:
+            from_doc.executescript(SCHEMA.read_text(encoding="utf-8"))
+            apply_schema(from_runtime)
+            self.assertEqual(_shape(from_doc), _shape(from_runtime))
+            self.assertTrue(_shape(from_runtime)["tables"], "runtime schema has no tables")
+            self.assertTrue(_shape(from_runtime)["triggers"], "runtime schema has no triggers")
+        finally:
+            from_doc.close()
+            from_runtime.close()
+
+    def test_doc_orders_tables_before_indexes_before_triggers(self):
+        kinds = [_statement_kind(s) for s in _split_statements(SCHEMA.read_text(encoding="utf-8"))]
+        rank = {"pragma": 0, "table": 1, "index": 2, "trigger": 3}
+        self.assertEqual([rank[k] for k in kinds], sorted(rank[k] for k in kinds))
 
 
 if __name__ == "__main__":

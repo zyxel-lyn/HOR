@@ -21,10 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .adapters.base import AdapterError
 from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
 from .mission.runner import MissionRunner
-from .mission.states import MissionState, TaskState
-from .mission.store import MissionStore
+from .mission.states import GuardError, MissionState, TaskState, TransitionError
+from .mission.store import MissionStore, StoreError
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
 TERMINAL = {MissionState.COMPLETED.value, MissionState.FAILED.value, MissionState.STOPPED.value}
@@ -213,6 +214,33 @@ def _load_manifest_file(path: str) -> dict:
     return data
 
 
+def _coerce_max_attempts(value, tid: str) -> int:
+    """R5-01: integer positif sebagai kontrak utama. Tolak boolean, desimal,
+    null, objek, array, string numerik, dan nilai di luar kapasitas SQLite."""
+    if isinstance(value, bool):
+        raise CliError(f"max_attempts {tid} harus integer positif, bukan boolean")
+    if value is None:
+        raise CliError(f"max_attempts {tid} tidak boleh null")
+    if isinstance(value, float):
+        raise CliError(f"max_attempts {tid} tidak boleh desimal")
+    if not isinstance(value, int):
+        raise CliError(f"max_attempts {tid} harus integer positif")
+    if value <= 0:
+        raise CliError(f"max_attempts {tid} harus positif (diberi {value})")
+    if value > 9223372036854775807:
+        raise CliError(f"max_attempts {tid} melebihi kapasitas penyimpanan SQLite")
+    return value
+
+
+def _coerce_inspection_required(value, tid: str) -> bool:
+    """R5-02: inspeksi wajib boolean asli. Tolak 'true'/'false', angka, null."""
+    if value is None:
+        raise CliError(f"inspection_required {tid} tidak boleh null")
+    if not isinstance(value, bool):
+        raise CliError(f"inspection_required {tid} harus boolean (true/false)")
+    return value
+
+
 def _validate_tasks(tasks: list[dict]) -> list[dict]:
     """Validate the task graph BEFORE anything is written."""
     ids: set[str] = set()
@@ -231,6 +259,10 @@ def _validate_tasks(tasks: list[dict]) -> list[dict]:
             raise CliError(f"deps {tid} harus list")
         if tid in deps:
             raise CliError(f"task {tid} bergantung pada dirinya sendiri")
+        task["max_attempts"] = _coerce_max_attempts(
+            task.get("max_attempts", 2), tid)
+        task["inspection_required"] = _coerce_inspection_required(
+            task.get("inspection_required", False), tid)
     for task in tasks:
         for d in task.get("deps") or []:
             if d not in ids:
@@ -260,13 +292,10 @@ def cmd_create(args) -> int:
     tasks = _validate_tasks(_load_manifest_file(args.manifest)["tasks"]) if args.manifest else []
     store = _store(args)
     try:
-        mid = store.create_mission(args.name, str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(tasks):
-            store.add_task(mid, task["task_id"], task.get("title") or task["task_id"],
-                           task["instruction"], deps=task.get("deps") or [],
-                           manifest_pos=task.get("manifest_pos", i),
-                           max_attempts=task.get("max_attempts", 2),
-                           expected_content=task.get("expected_content"))
+        # R5-01: mission + tasks are one atomic unit; a late task failure
+        # leaves no partial mission behind.
+        mid = store.create_mission_with_tasks(
+            args.name, str(ws), tasks, max_tasks=args.max_tasks)
     finally:
         store.close()
     _emit(args, f"mission dibuat: {mid}\n  task: {len(tasks)}",
@@ -292,6 +321,8 @@ def _run_engine(args, mission_id: str | None = None) -> int:
     finally:
         store.close()
     human = [f"status: {res.status}"]
+    if res.reason:
+        human.append(f"reason: {res.reason}")
     if res.recovery_actions:
         human += ["recovery:"] + [f"  {a}" for a in res.recovery_actions]
     human += [f"  {t}: {f} -> {o} ({s}s)" for t, f, o, s in res.transitions]
@@ -344,13 +375,17 @@ def cmd_submit(args) -> int:
 
     store = _store(args)
     try:
-        mid = store.create_mission(args.name or "submitted", str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(plan.tasks):
-            store.add_task(mid, task.task_id, task.task_id, task.instruction,
-                           deps=list(task.deps), manifest_pos=i,
-                           expected_content=task.expected_content,
-                           inspection_required=task.inspector is not None,
-                           artifact_dir=str(ws))
+        # R5 fix: mission + every task is ONE transaction. A late task
+        # validation failure rolls the whole unit back: no partial mission.
+        plan_tasks = [
+            {"task_id": t.task_id, "title": t.task_id, "instruction": t.instruction,
+             "deps": list(t.deps), "manifest_pos": i,
+             "expected_content": t.expected_content,
+             "inspection_required": t.inspector is not None,
+             "artifact_dir": str(ws)}
+            for i, t in enumerate(plan.tasks)]
+        mid = store.create_mission_with_tasks(
+            args.name or "submitted", str(ws), plan_tasks, max_tasks=args.max_tasks)
         out = ws / "evidence" / "directive-plan.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(plan.to_json(), encoding="utf-8")
@@ -411,6 +446,18 @@ def cmd_pause(args) -> int:
 
 def cmd_stop(args) -> int:
     return _lifecycle(args, MissionState.STOPPED)
+
+
+def cmd_reopen(args) -> int:
+    """Keputusan owner membuka kembali mission BLOCKED (R5-01, audit #2)."""
+    store = _store(args)
+    try:
+        status = store.reopen_mission(args.mission_id, args.reason)
+    finally:
+        store.close()
+    _emit(args, f"mission {args.mission_id}: BLOCKED -> {status} (keputusan owner)",
+          {"mission_id": args.mission_id, "status": status, "changed": True})
+    return EXIT_OK
 
 
 def cmd_resolve(args) -> int:
@@ -659,6 +706,11 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--reason", required=True)
     rv.set_defaults(func=cmd_resolve)
 
+    ro = msub.add_parser("reopen", help="owner: buka kembali mission BLOCKED (alasan eksplisit)")
+    common(ro)
+    ro.add_argument("--reason", required=True)
+    ro.set_defaults(func=cmd_reopen)
+
     doc = sub.add_parser("doctor", help="periksa kesiapan environment")
     doc.add_argument("--database", required=True)
     doc.add_argument("--workspace", default=None)
@@ -678,19 +730,19 @@ def main(argv: list[str] | None = None) -> int:
     except CliError as e:
         print(f"error: {e}", file=sys.stderr)
         return e.code
-    except Exception as e:  # noqa: BLE001
-        # Engine refusals (TransitionError, StoreError, ...) are reported as a
-        # refusal with a real message, never as a traceback.
-        from .mission.store import StoreError
-        from .mission.states import TransitionError
-        from .adapters.base import AdapterError
-        if isinstance(e, (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
-                          OSError, subprocess.SubprocessError)):
-            # A missing runtime (OMP, REA, a shell) is an environment problem:
-            # report it structurally instead of faking execution success.
-            print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
-            return EXIT_REFUSED
-        raise
+    except (StoreError, TransitionError, GuardError, AdapterError, sqlite3.DatabaseError,
+              OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
+        # Engine refusals (TransitionError, StoreError, GuardError, ...) are
+        # reported as a refusal with a real message, never as a traceback.
+        # GuardError subclasses ValueError, so it must be listed BEFORE the
+        # ValueError (usage error, exit 1) handler below.
+        print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ValueError as e:  # noqa: BLE001
+        # Invalid argument values (e.g. --max-tasks -1, non-boolean manifest
+        # field) are usage errors: exit 1, never a traceback.
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
     except KeyboardInterrupt:
         return 130
 

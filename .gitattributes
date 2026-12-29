@@ -1,0 +1,2 @@
+# R5: the schema document is generated from schema.py and must stay LF.
+docs/architecture/schema-v0.2.sql text eol=lf

@@ -460,34 +460,52 @@ def _hermes_available() -> bool:
         return False
 
 
-@unittest.skipUnless(_hermes_available(), "submit butuh Hermes runtime")
-class SubmitEndToEnd(unittest.TestCase):
-    """One public command: directive -> persisted plan -> run (inspection policy kept)."""
+# Real Hermes is a model provider: never implied, never silent.
+_REAL_HERMES_MARKER = "HOR_REAL_HERMES=1"
+_REAL_HERMES_NOT_EXECUTED = (
+    "NOT EXECUTED: real-Hermes integration is opt-in; set " + _REAL_HERMES_MARKER +
+    " (needs the real hermes CLI and a model provider)")
 
-    def cli(self, *args, timeout=1800):
-        env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-        return subprocess.run([sys.executable, "-m", "hor.cli", *args], cwd=str(ROOT),
-                              capture_output=True, text=True, timeout=timeout, env=env)
+
+class SubmitEndToEnd(unittest.TestCase):
+    """One public command: directive -> persisted plan -> run (inspection policy kept).
+
+    Deterministic: every test drives `mission submit` with a fake Hermes
+    executable (HOR_HERMES_CLI -> temp script). No network, no model.
+    """
 
     def _submit_with_fake_hermes(self, directive: str, tasks: list[dict]) -> tuple[int, str, Path]:
-        import textwrap
         ws = Path(tempfile.mkdtemp(prefix="fakeh_"))
         fake = ws / "fake_hermes.py"
-        fake.write_text("import json\nprint(json.dumps(" + repr({"tasks": tasks, "unresolved": []}) + "))\n",
-                        encoding="utf-8")
+        called = ws / "hermes_called.txt"
+        fake.write_text(
+            "import json, pathlib, sys\n"
+            "pathlib.Path(" + repr(str(called)) + ").write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n"
+            "print(json.dumps(" + repr({"tasks": tasks, "unresolved": []}) + "))\n",
+            encoding="utf-8")
+        # An executable named *hermes* so compiled_by/plan provenance can be asserted.
+        if os.name == "nt":
+            launcher = ws / "hermes_fake.cmd"
+            launcher.write_text(f'@echo off\r\n"{sys.executable}" "{fake}" %*\r\n', encoding="utf-8")
+        else:
+            launcher = ws / "hermes_fake"
+            launcher.write_text(f'#!{sys.executable}\nexec(open({str(fake)!r}).read())\n', encoding="utf-8")
+            launcher.chmod(0o755)
         (ws / "directive.md").write_text(directive, encoding="utf-8")
-        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
-               "HOR_HERMES_CLI": f'"{sys.executable}" "{fake}"'}
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8",
+               "HOR_HERMES_CLI": f'"{launcher}"'}
         r = subprocess.run([sys.executable, "-m", "hor.cli", "mission", "submit", "--workspace", str(ws),
                             "--database", str(ws / "m.db"), "--directive-file", str(ws / "directive.md"), "--json"],
                            cwd=str(ROOT), capture_output=True, text=True, timeout=180, env=env)
         return r.returncode, (r.stderr or r.stdout), ws
 
     def test_hermes_dropping_a_requirement_is_refused(self):
-        code, out, _ = self._submit_with_fake_hermes(
+        code, out, ws = self._submit_with_fake_hermes(
             "1. Tulis A.txt berisi: A:alpha\n2. Tulis B.txt berisi: B:beta\n",
             [{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
               "expected_content": "A:alpha"}])
+        self.assertTrue((ws / "hermes_called.txt").is_file(),
+                        "Hermes palsu tidak terpanggil: jalur submit tidak deterministik")
         self.assertEqual(code, 2)
         self.assertIn("R-02", out)
 
@@ -496,13 +514,74 @@ class SubmitEndToEnd(unittest.TestCase):
             "1. Tulis A.txt berisi: A:alpha lalu periksa A.txt dengan REA\n",
             [{"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
               "expected_content": "A:alpha", "needs_rea": False}])
+        self.assertTrue((ws / "hermes_called.txt").is_file(),
+                        "Hermes palsu tidak terpanggil: jalur submit tidak deterministik")
         self.assertEqual(code, 0, out)
-        stored = sqlite3.connect(ws / "m.db").execute(
-            "SELECT inspection_required FROM tasks WHERE task_id='A'").fetchone()[0]
-        self.assertEqual(stored, 1)
+        con = sqlite3.connect(ws / "m.db")
+        row = con.execute(
+            "SELECT expected_content, inspection_required FROM tasks WHERE task_id='A'").fetchone()
+        plan_json, by = con.execute("SELECT plan_json, compiled_by FROM missions").fetchone()
+        con.close()
+        self.assertEqual(row, ("A:alpha", 1), "flag inspection_required hilang dari plan tersimpan")
+        self.assertTrue(plan_json)
+        self.assertIn("hermes", by.lower())
+        persisted = json.loads(plan_json)
+        self.assertEqual([t["inspector"] for t in persisted["tasks"]], ["rea"])
 
     def test_submit_persists_the_plan(self):
-        ws = Path(tempfile.mkdtemp(prefix="submit_"))
+        code, out, ws = self._submit_with_fake_hermes(DIRECTIVE, [
+            {"task_id": "A", "instruction": "Tulis A.txt berisi A:alpha", "deps": [],
+             "expected_content": "A:alpha"},
+            {"task_id": "B", "instruction": "Tulis B.txt dari A.txt berisi B:beta", "deps": ["A"],
+             "expected_content": "B:beta"}])
+        self.assertTrue((ws / "hermes_called.txt").is_file(),
+                        "Hermes palsu tidak terpanggil: jalur submit tidak deterministik")
+        self.assertEqual(code, 0, out)
+        out_json = json.loads(out)
+        con = sqlite3.connect(ws / "m.db")
+        plan_json, sha, by = con.execute(
+            "SELECT plan_json, directive_sha256, compiled_by FROM missions").fetchone()
+        tasks = con.execute("SELECT task_id, deps, expected_content, inspection_required "
+                            "FROM tasks ORDER BY manifest_pos").fetchall()
+        con.close()
+        self.assertTrue(plan_json)
+        self.assertEqual(sha, out_json["directive_sha256"])
+        self.assertIn("hermes", by.lower())
+        self.assertEqual([t[0] for t in tasks], ["A", "B"])
+        self.assertEqual(tasks[1][1], '["A"]')
+        self.assertEqual([t[2] for t in tasks], ["A:alpha", "B:beta"])
+        self.assertEqual([t[3] for t in tasks], [0, 0])
+        persisted = json.loads(plan_json)
+        self.assertEqual([t["task_id"] for t in persisted["tasks"]], ["A", "B"])
+        self.assertEqual([r["resolved"] for r in persisted["requirements"]], [True, True])
+
+    def test_real_hermes_variant_is_opt_in_and_reported(self):
+        """The real-Hermes variant may neither pass nor skip silently."""
+        opted_in = os.environ.get("HOR_REAL_HERMES") == "1"
+        skipped = bool(getattr(RealHermesSubmit, "__unittest_skip__", False))
+        reason = str(getattr(RealHermesSubmit, "__unittest_skip_why__", ""))
+        self.assertEqual(skipped, not opted_in)
+        if not opted_in:
+            self.assertIn("NOT EXECUTED", reason)
+            self.assertIn(_REAL_HERMES_MARKER, reason)
+
+
+@unittest.skipUnless(os.environ.get("HOR_REAL_HERMES") == "1", _REAL_HERMES_NOT_EXECUTED)
+class RealHermesSubmit(unittest.TestCase):
+    """Genuine `mission submit` against the real Hermes CLI (opt-in, needs a model).
+
+    Run with HOR_REAL_HERMES=1 only where Hermes and its provider exist; the
+    deterministic SubmitEndToEnd proves the same contract without them.
+    """
+
+    def cli(self, *args, timeout=1800):
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8"}
+        return subprocess.run([sys.executable, "-m", "hor.cli", *args], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=timeout, env=env)
+
+    def test_real_hermes_submit_persists_the_plan(self):
+        self.assertTrue(_hermes_available(), f"{_REAL_HERMES_MARKER} diminta tetapi Hermes tidak ditemukan")
+        ws = Path(tempfile.mkdtemp(prefix="realhermes_"))
         d = ws / "directive.md"
         d.write_text(DIRECTIVE, encoding="utf-8")
         r = self.cli("mission", "submit", "--workspace", str(ws), "--database", str(ws / "m.db"),
@@ -519,6 +598,7 @@ class SubmitEndToEnd(unittest.TestCase):
         self.assertIn("hermes", by.lower())
         self.assertEqual([t[0] for t in tasks], ["A", "B"])
         self.assertEqual(tasks[1][1], '["A"]')
+        self.assertEqual([t[2] for t in tasks], ["A:alpha", "B:beta"])
 
 
 if __name__ == "__main__":
