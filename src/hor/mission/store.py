@@ -829,6 +829,35 @@ class MissionStore:
                            f"outcome {outcome.value}: tidak diulang otomatis", finished_at=utcnow())
             return TaskState.BLOCKED.value
 
+    def requeue_transient(self, run_id: str) -> str:
+        """R5-07C: return a transiently failed, identity-less run to the queue.
+
+        Used inside the caller's transaction right after :meth:`mark_run_facts`
+        closed the run for a transient post-claim failure. Only a run that never
+        recorded a worker identity may be returned; the task goes back to READY
+        and the claim does not consume the retry budget.
+        """
+        with self.immediate():
+            r = self.get_run(run_id)
+            if r["status"] != EXITED:
+                raise StoreError(f"run {run_id} belum EXITED: status {r['status']}")
+            if r["worker_pid"] is not None:
+                raise StoreError(
+                    f"run {run_id} punya identitas worker: tidak di-requeue otomatis")
+            task_id = r["task_id"]
+            t = self.get_task(task_id)
+            if TaskState(t["status"]) is not TaskState.BLOCKED:
+                raise StoreError(
+                    f"task {task_id} berstatus {t['status']}: tidak dapat dikembalikan ke antrean")
+            self._set_task(task_id, TaskState.READY, "runner",
+                           "transient: task dikembalikan ke antrean")
+            self._con.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE task_id=?",
+                              (task_id,))
+            self._con.execute(
+                "UPDATE missions SET tasks_done=MAX(tasks_done-1,0), updated_at=? WHERE mission_id=?",
+                (utcnow(), r["mission_id"]))
+            return TaskState.READY.value
+
     def verify_and_attach(self, task_id: str, run_id: str, token: int,
                           verification: dict) -> str:
         """Guarded verification: the ONLY method that may set VERIFIED.
@@ -918,10 +947,13 @@ class MissionStore:
         start/resume refuse it, pause is not a legal transition and resolve_task
         only touches a task row. This explicit, reasoned owner action moves
         BLOCKED -> RUNNING. It refuses while the recovery plan of the mission
-        holds any verdict other than REARM_SAFE or RESOLVED_BY_OWNER: BLOCKED
-        (dispatch marker without worker identity), OWNER_DECIDES (worker
-        confirmed alive) and FACTS_UNKNOWN (worker identity or status cannot be
-        established). It never stops a worker and never changes ownership itself.
+        holds any verdict other than REARM_SAFE or RESOLVED_BY_OWNER: OWNER_DECIDES
+        (worker confirmed alive), FACTS_UNKNOWN (worker identity or status cannot
+        be established) and BLOCKED for a run that recorded a worker identity.
+        R5-07C: a run still DISPATCHED with worker_pid IS NULL has no identified
+        worker; the owner reopen closes it as ABORTED, releases its lease and
+        returns the task to READY. It never stops a worker and never changes
+        ownership itself.
         """
         if not reason or not reason.strip():
             raise StoreError("pembukaan kembali mission butuh alasan eksplisit")
@@ -933,17 +965,59 @@ class MissionStore:
             if cur is not MissionState.BLOCKED:
                 raise StoreError(
                     f"mission {cur.value}: hanya BLOCKED yang dapat dibuka kembali oleh owner")
-            from .recovery import REARM_SAFE, RESOLVED_BY_OWNER, plan_recovery
+            from .recovery import (BLOCKED as _PLAN_BLOCKED, REARM_SAFE,
+                                   RESOLVED_BY_OWNER, plan_recovery)
             plan = plan_recovery(self._con, mission_id)
             unsafe = [v for v in plan.verdicts
                       if v.verdict not in (REARM_SAFE, RESOLVED_BY_OWNER)]
-            if unsafe:
+            # R5-07C: a run DISPATCHED with worker_pid IS NULL has no identified
+            # worker. The owner may reopen the mission past it: the run is closed
+            # as ABORTED, its lease released, and the task returned to READY for
+            # the next attempt. No worker is stopped and ownership is untouched.
+            escapable, blocked = [], []
+            for v in unsafe:
+                r = self._con.execute(
+                    "SELECT status, worker_pid FROM runs WHERE run_id=?",
+                    (v.run_id,)).fetchone()
+                if (v.verdict == _PLAN_BLOCKED and r is not None
+                        and r["status"] == "DISPATCHED" and r["worker_pid"] is None):
+                    escapable.append(v)
+                else:
+                    blocked.append(v)
+            if blocked:
                 raise StoreError(
                     "reopen ditolak: run belum aman untuk dilanjutkan: "
                     + ", ".join(
                         f"task {v.task_id} run {v.run_id} verdict {v.verdict}"
                         + (f" pid {v.worker_pid}" if v.worker_pid is not None else "")
-                        for v in unsafe))
+                        for v in blocked))
+            for v in escapable:
+                r = self.get_run(v.run_id)
+                task_id = r["task_id"]
+                attempt = r["attempt"]
+                self._con.execute(
+                    "UPDATE runs SET status='ABORTED', outcome='ABORTED', attempt_original=attempt, "
+                    "attempt=-(attempt * 1000 + (SELECT COUNT(*) FROM runs WHERE task_id=? "
+                    "AND status='ABORTED')), error=?, finished_at=? WHERE run_id=?",
+                    (task_id, "reopen: dispatch tanpa identitas worker di-abat owner",
+                     utcnow(), v.run_id))
+                self._con.execute("DELETE FROM leases WHERE task_id=?", (task_id,))
+                self._con.execute("DELETE FROM resource_locks WHERE task_id=?", (task_id,))
+                self._con.execute("UPDATE tasks SET attempts=MAX(attempts-1,0) WHERE task_id=?",
+                                  (task_id,))
+                self._con.execute(
+                    "UPDATE missions SET tasks_done=MAX(tasks_done-1,0), updated_at=? "
+                    "WHERE mission_id=?", (utcnow(), mission_id))
+                tstate = TaskState(self.get_task(task_id)["status"])
+                detail = f"reopen: run {v.run_id[:8]} di-abat (tanpa identitas worker)"
+                if tstate is TaskState.CLAIMED:
+                    self._set_task(task_id, TaskState.READY, actor, detail)
+                elif tstate is TaskState.DISPATCHED:
+                    self._set_task(task_id, TaskState.BLOCKED, actor, detail)
+                    self._set_task(task_id, TaskState.READY, actor, detail)
+                elif tstate not in (TaskState.PENDING, TaskState.READY):
+                    raise StoreError(
+                        f"task {task_id} berstatus {tstate.value}: reopen ditolak")
             mission(cur, MissionState.RUNNING)  # legal table
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (MissionState.RUNNING.value, utcnow(), mission_id))

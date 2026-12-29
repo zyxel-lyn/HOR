@@ -583,19 +583,23 @@ class PostAudit2Tests(TxnBase):
     def _blocked(self, mid):
         self.store.mission_to(mid, MissionState.BLOCKED, "runner", "uji reopen")
 
-    def test_reopen_refused_for_blocked_marker_without_identity(self):
+    def test_reopen_closes_dispatched_run_without_identity(self):
+        """R5-07C: no identified worker -> owner reopen aborts the run and requeues."""
         mid = self._running()
         c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
         self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
         self._blocked(mid)
-        with self.assertRaises(StoreError) as cm:
-            self.store.reopen_mission(mid, "coba buka")
-        msg = str(cm.exception)
-        self.assertIn("A", msg)
-        self.assertIn(c.run_id, msg)
-        self.assertIn("BLOCKED", msg)
-        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
-        self.assertIsNone(self.store.get_run(c.run_id)["worker_pid"])
+        status = self.store.reopen_mission(mid, "coba buka")
+        self.assertEqual(status, "RUNNING")
+        self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+        run = self.store.get_run(c.run_id)
+        self.assertIsNone(run["worker_pid"])
+        self.assertEqual(run["status"], "ABORTED")
+        self.assertEqual(self.store.get_task("A")["status"], "READY")
+        self.assertEqual(self.store._con.execute(
+            "SELECT COUNT(*) FROM leases WHERE task_id='A'").fetchone()[0], 0)
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.assertEqual(c2.attempt, 1)
 
     def test_reopen_refused_for_facts_unknown(self):
         mid = self._running()
@@ -861,6 +865,136 @@ class PostAudit3Tests(TxnBase):
         self.assertEqual(res.status, "BLOCKED")
         self.assertTrue(res.material_failure)
         self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+
+class PostAudit4Tests(TxnBase):
+    """R5-07C: audit #4 corrections (F5 residual)."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _running(self, tid="A"):
+        mid = self.store.create_mission("p4", self.tmp)
+        self.store.add_task(mid, tid, tid, f"kerjakan {tid}", manifest_pos=0)
+        self.store.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        return mid
+
+    class _Busy(sqlite3.OperationalError):
+        sqlite_errorcode = 5
+
+    def _run_transient(self, tid, method, exc):
+        mid = self._running(tid)
+        adapter = _SpawningAdapter()
+        orig = MissionStore.mark_run_facts
+        calls = []
+
+        def spy(store_self, *a, **kw):
+            calls.append((a, kw))
+            return orig(store_self, *a, **kw)
+
+        target = MissionRunner if method == "_persist_manifest" else MissionStore
+        with mock.patch.object(target, method, side_effect=exc), \
+             mock.patch.object(MissionStore, "mark_run_facts", new=spy):
+            r = MissionRunner(self.store, adapter, self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        return res, mid, calls
+
+    # ---------------------------------------------------------------- T1
+    def test_transient_post_claim_persists_run_facts(self):
+        for n, method in enumerate(("mark_dispatch_attempted", "_persist_manifest",
+                                    "record_identity")):
+            tid = f"T{n}"
+            with self.subTest(method=method):
+                res, mid, calls = self._run_transient(
+                    tid, method, self._Busy("database is locked"))
+                self.assertEqual(res.status, "BOUNDED", res.reason)
+                self.assertFalse(res.material_failure)
+                self.assertEqual(self.store.get_mission(mid)["status"], "RUNNING")
+                self.assertTrue(calls, f"mark_run_facts tidak dipanggil untuk {method}")
+                run = self.store._con.execute(
+                    "SELECT status, error FROM runs WHERE task_id=?", (tid,)).fetchone()
+                self.assertNotEqual(run["status"], "DISPATCHED",
+                                    "run tanpa worker tidak boleh tetap in-flight")
+                self.assertIn("tertunda (database)", run["error"] or "")
+                status = self.store.get_task(tid)["status"]
+                self.assertIn(status, ("READY", "PENDING"), "task harus bisa diklaim ulang")
+
+    # ---------------------------------------------------------------- T2
+    def test_non_sqlite_identity_error_is_material_blocked(self):
+        mid = self._running()
+        adapter = _SpawningAdapter()
+        with mock.patch.object(MissionStore, "record_identity",
+                               side_effect=StoreError("fencing token bukan aktif")):
+            r = MissionRunner(self.store, adapter, self.tmp, None, "hrt/x",
+                              evidence_dir=os.path.join(self.tmp, "ev"))
+            res = r.run(mid, max_tasks=2, deadline_s=30, task_timeout_s=5, heartbeat_s=1)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertTrue(res.material_failure)
+        self.assertIn("fencing token bukan aktif", res.reason)
+        self.assertTrue(adapter.live.cancelled, "worker harus dibatalkan")
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+
+    def test_non_sqlite_identity_error_cli_exits_2(self):
+        ws = Path(tempfile.mkdtemp(prefix="t2cli_"))
+        db = ws / "m.db"
+        code, out, _err = self._cli(["mission", "create", "--name", "m", "--workspace",
+                                     str(ws), "--database", str(db), "--json"])
+        self.assertEqual(code, 0)
+        mid = json.loads(out)["mission_id"]
+        st = MissionStore(db)
+        st.add_task(mid, "A", "A", "kerjakan A", manifest_pos=0)
+        st.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        st.close()
+        live = _FakeLive()
+        with mock.patch("hor.adapters.omp.find_omp", return_value=["omp"]), \
+             mock.patch("hor.adapters.omp.OmpAdapter.spawn", return_value=live), \
+             mock.patch.object(MissionStore, "record_identity",
+                               side_effect=StoreError("fencing token bukan aktif")):
+            code, _out, err = self._cli(["mission", "start", "--mission-id", mid,
+                                         "--database", str(db), "--max-tasks", "1"])
+        self.assertEqual(code, 2, err)
+        con = sqlite3.connect(db)
+        status = con.execute("SELECT status FROM missions WHERE mission_id=?",
+                             (mid,)).fetchone()[0]
+        con.close()
+        self.assertEqual(status, "BLOCKED")
+
+    # ---------------------------------------------------------------- T3
+    def test_reopen_aborts_dispatched_run_without_worker(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.mission_to(mid, MissionState.BLOCKED, "runner", "material")
+        with mock.patch("hor.adapters.base.process_identity") as pi:
+            self.assertEqual(self.store.reopen_mission(mid, "owner lanjut", "owner"), "RUNNING")
+            pi.assert_not_called()
+        self.assertEqual(self.store.get_run(c.run_id)["status"], "ABORTED")
+        self.assertIsNone(self.store.get_run(c.run_id)["worker_pid"])
+        self.assertEqual(self.store.get_task("A")["status"], "READY")
+        ev = self.store._con.execute(
+            "SELECT actor, detail FROM events WHERE kind='resolution' AND mission_id=? "
+            "ORDER BY event_id DESC LIMIT 1", (mid,)).fetchone()
+        self.assertEqual(ev["actor"], "owner")
+        self.assertIn("owner lanjut", ev["detail"])
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.assertEqual(c2.task_id, "A")
+
+    def test_reopen_still_refuses_run_with_recorded_worker(self):
+        mid = self._running()
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 424242, 1)
+        self.store.mission_to(mid, MissionState.BLOCKED, "runner", "material")
+        with mock.patch("hor.adapters.base.process_identity",
+                        side_effect=ProcessGone(424242)):
+            with self.assertRaises(StoreError):
+                self.store.reopen_mission(mid, "coba buka")
+        self.assertEqual(self.store.get_mission(mid)["status"], "BLOCKED")
+        self.assertEqual(self.store.get_task("A")["status"], "RUNNING")
 
 
 if __name__ == "__main__":

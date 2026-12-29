@@ -166,6 +166,21 @@ class MissionRunner:
         if _sqlite_transient(exc):
             res.reason = res.reason or f"{phase} {tid} tertunda (database): {exc}"
             res.notes.append(f"sqlite transient {tid}: {exc}")
+            # R5-07C: persist the raw run facts best effort and return the task
+            # to the queue, so recovery no longer sees an in-flight DISPATCHED
+            # run without a worker identity (a permanent dead end). Both writes
+            # share one transaction: if the database refuses them (e.g.
+            # readonly), the note records it and the transient outcome below is
+            # unchanged (mission RUNNING, result BOUNDED, exit 0).
+            try:
+                with self.store.immediate():
+                    self.store.mark_run_facts(
+                        claim.run_id, claim.fencing_token,
+                        RunFacts(exit_code=None, agent_end=False, final_stop_reason=None,
+                                 error=res.reason or f"{phase} {tid} tertunda (database)"))
+                    self.store.requeue_transient(claim.run_id)
+            except Exception as e:  # noqa: BLE001
+                res.notes.append(f"mark_run_facts {tid} gagal: {e}")
             return
         reason = f"{phase} {tid} gagal: {type(exc).__name__}: {exc}"
         res.status = "BLOCKED"
@@ -366,10 +381,14 @@ class MissionRunner:
                     self._sqlite_loop_failure(res, tid, claim, "identity", e)
                     break
                 except Exception as e:  # noqa: BLE001
+                    # R5-07C: a non-SQLite store error at identity is material
+                    # too (e.g. a stale fencing token): persist BLOCKED and let
+                    # the CLI exit 2 instead of reconciling to BOUNDED exit 0.
                     live.cancel()
                     self._worker = None
                     res.status = "BLOCKED"
                     res.reason = f"identity {tid} gagal: {e}"
+                    res.material_failure = True
                     break
 
                 # 5. bounded wait with heartbeat, then real execution facts

@@ -34,20 +34,27 @@ task not in a claimable state, mission no longer RUNNING, or SQLite
 (retries exhausted, a legacy non-integer budget row, or any other SQLite error
 such as `no such table`, `attempt to write a readonly database` or
 `disk I/O error`) persists the mission as `BLOCKED` and exits 2. The same
-SQLite classification applies to every write the runner makes after the claim:
-the dispatch marker, the attempt manifest, and the worker identity record
-(`record_identity`) — a material error there also cancels the worker, persists
-the mission as `BLOCKED`, and exits 2. A SQLite error without
+SQLite classification applies to the post-claim writes the runner makes before
+the worker is identified: the dispatch marker and the worker identity record
+(`record_identity`). The attempt manifest itself is written as JSON on disk
+only, so it does not touch SQLite; a non-SQLite store error at
+`record_identity` is material too. A material error there also cancels the
+worker, persists the mission as `BLOCKED`, and exits 2. A SQLite error without
 `sqlite_errorcode` counts as transient only when its message names the database
 as locked or busy (`database is locked`, `database table is locked`,
-`database is busy`); `no such table: busy_tasks` is material.
+`database is busy`); `no such table: busy_tasks` is material. A transient error
+after the claim records the run facts best effort and returns the task to the
+queue, leaving the mission `RUNNING` and the invocation `BOUNDED` (exit 0).
 
 `BLOCKED` is a holding state, not a dead end: the owner reopens it with
 `mission reopen --mission-id <id> --reason <text>`, which records a
 `resolution` event. Reopen is refused while the recovery plan holds any verdict
-other than `REARM_SAFE` or `RESOLVED_BY_OWNER` (`BLOCKED`, `OWNER_DECIDES`,
-`FACTS_UNKNOWN`); it never stops a worker or changes ownership itself.
-`mission resolve` adjudicates an exited run (`rearm` / `cancel` /
+other than `REARM_SAFE` or `RESOLVED_BY_OWNER` (`OWNER_DECIDES`, `FACTS_UNKNOWN`,
+or `BLOCKED` for a run that already recorded a worker identity), with one
+exception: a run still `DISPATCHED` with `worker_pid IS NULL` (no identified
+worker) is closed as `ABORTED`, its lease released, and its task returned to
+`READY` for the next claim. Reopen never stops a worker or changes ownership
+itself. `mission resolve` adjudicates an exited run (`rearm` / `cancel` /
 `accept-partial`); it does not move a mission out of `BLOCKED`.
 
 ## Environment
