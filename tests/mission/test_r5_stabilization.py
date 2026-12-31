@@ -190,7 +190,12 @@ class B26InspectionPolicyTests(TxnBase):
             "SELECT inspection_required FROM tasks WHERE task_id='A'").fetchone()[0], 1)
 
     def _verified(self, tid):
-        """Drives one task to VERIFIED through the real store lifecycle."""
+        """Drives one task to VERIFIED through the real store lifecycle.
+
+        R5-V1: the run is real and EXITED, and the inspection evidence (where a
+        test adds one) carries a 64-hex sha256 and a ``rea:`` source, because
+        the strengthened shared gate only accepts valid evidence.
+        """
         self.store._con.execute("UPDATE tasks SET inspection_required=1 WHERE task_id=?", (tid,))
         self.store._con.commit()
         if self.store.get_mission(self.store.get_task(tid)["mission_id"])["status"] != "RUNNING":
@@ -255,8 +260,8 @@ class B26InspectionPolicyTests(TxnBase):
         mid = self.store.create_mission_with_tasks("g5", self.tmp, [
             {"task_id": "A", "instruction": "x", "inspection_required": True}])
         c = self._verified("A")
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p", "s", "rea",
-                                note="ok")
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                "a" * 64, "rea:inspect_artifact", note="ok")
         r = MissionRunner(self.store, _NullAdapter(), self.tmp, None, "hrt/x",
                           evidence_dir=os.path.join(self.tmp, "ev"))
         self.assertEqual(r._missing_required_inspections(mid), [])

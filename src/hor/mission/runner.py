@@ -133,6 +133,14 @@ class MissionRunner:
             self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "mulai")
         elif MissionState(m["status"]) is MissionState.COMPLETED:
             # Nothing left to execute: only the report/receipt may be missing.
+            # R5-V1 (F-02/C3): the shared gate still runs before ANY report is
+            # written: a mission that requires an inspection is never reported
+            # COMPLETED without its valid persisted evidence.
+            missing = self._missing_required_inspections(mission_id)
+            if missing:
+                res.status = "BLOCKED"
+                res.reason = "required inspection belum lengkap: " + ",".join(missing)
+                return res
             res.status = "COMPLETED"
             res.report_path = self._write_report(res)
             return res
@@ -351,7 +359,14 @@ class MissionRunner:
             self._worker = None
 
         # reconcile + one durable report
-        verdict, pending = self.store.reconcile(mission_id)
+        verdict, pending = self.store.reconcile(mission_id, evidence_dir=self.evidence_dir)
+        # R5-V1 (F-02/F-03): one shared gate decides finalization. Gaps mean
+        # BLOCKED and no report, whatever verdict reconcile returned.
+        gate_gaps = self._missing_required_inspections(mission_id)
+        if gate_gaps:
+            res.status = "BLOCKED"
+            res.reason = "required inspection belum lengkap: " + ",".join(gate_gaps)
+            return res
         if res.material_failure and verdict not in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS",
                                                     "FAILED"):
             # R5-01: a material claim refusal is NOT a bounded stop. Reconciling
@@ -370,13 +385,8 @@ class MissionRunner:
         if pending and verdict != "INCOMPLETE":
             res.reason = "pending: " + ",".join(pending)
         if verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS"):
-            # HOR-039: no report is marked delivered unless every required
-            # inspection is persisted for every verified task.
-            missing = self._missing_required_inspections(mission_id)
-            if missing:
-                res.status = "BLOCKED"
-                res.reason = "required inspection belum lengkap: " + ",".join(missing)
-                return res
+            # HOR-039: the shared gate above already proved every required
+            # inspection is persisted before any report is written.
             res.report_path = self._write_report(res)
         if res.status == "INCOMPLETE":
             res.status = "BOUNDED"
@@ -713,47 +723,8 @@ class MissionRunner:
         return self._artifacts.get(task_id)
 
     def _missing_required_inspections(self, mission_id: str) -> list[str]:
-        """Tasks that require an inspection but have no persisted REA evidence.
-
-        R5-02: the persistent policy (``tasks.inspection_required``) is the base
-        gate; a persisted run manifest can only ADD a requirement, never remove
-        one. A manifest that disappeared or disagrees cannot downgrade the gate.
-        """
-        missing: list[str] = []
-        for row in self.store.tasks(mission_id):
-            if row["status"] != TaskState.VERIFIED.value:
-                continue
-            required = bool(row["inspection_required"])
-            manifest_path = Path(self.evidence_dir) / "manifests"
-            if manifest_path.is_dir():
-                for f in manifest_path.glob("*.json"):
-                    # A corrupted or foreign manifest must never break the gate
-                    # AND must never lower it: unreadable files are skipped, the
-                    # DB policy above still stands.
-                    try:
-                        data = json.loads(f.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    if not isinstance(data, dict):
-                        continue
-                    if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
-                        required = True
-                        break
-            if not required:
-                continue
-            # R5-02: evidence from a DIFFERENT mission must not satisfy the
-            # gate. The row must be bound to THIS mission AND to a run that
-            # belongs to this mission and this task, so a row with a NULL or
-            # foreign run_id (for example inserted by hand, or orphaned after
-            # its run was deleted) cannot satisfy the requirement.
-            has_evidence = self.store._con.execute(
-                "SELECT COUNT(*) FROM evidence e JOIN runs r ON r.run_id = e.run_id "
-                "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
-                "AND e.run_id IS NOT NULL AND r.mission_id=? AND r.task_id=e.task_id",
-                (row["task_id"], mission_id, mission_id)).fetchone()[0]
-            if not has_evidence:
-                missing.append(row["task_id"])
-        return missing
+        """Thin delegate: the shared gate lives in MissionStore (R5-V1)."""
+        return self.store.missing_required_inspections(mission_id, self.evidence_dir)
 
     def _write_report(self, res: RunnerResult) -> str:
         """One durable report built from the WHOLE mission, written atomically."""

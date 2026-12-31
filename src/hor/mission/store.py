@@ -1112,7 +1112,70 @@ class MissionStore:
                 (status, error, utcnow(), status, utcnow(), mission_id, kind, key))
 
     # --------------------------------------------------------------- final
-    def reconcile(self, mission_id: str, actor: str = "runner") -> tuple[str, list[str]]:
+    def missing_required_inspections(self, mission_id: str,
+                                     evidence_dir: str | Path | None = None) -> list[str]:
+        """Tasks that REQUIRE an inspection but have no valid persisted REA evidence.
+
+        R5-V1 (F-02/F-03/VI-03/VI-04): the ONE shared gate used by every
+        finalization path (runner normal path, runner fast path, reconcile).
+        The persistent policy (``tasks.inspection_required``) is the base; a
+        persisted run manifest can only ADD a requirement, never remove one.
+        Evidence counts only when it is bound to this mission, this task and an
+        EXITED run of that task/mission, carries a 64-hex sha256, a ``rea:``
+        source and a non-null fencing token. Unreadable or foreign manifests
+        are skipped and never lower the gate.
+        """
+        import re as _re
+
+        if evidence_dir is None:
+            evidence_dir = Path(self.get_mission(mission_id)["workspace"]) / "evidence"
+        manifest_path = Path(evidence_dir) / "manifests"
+        sha_ok = _re.compile(r"^[0-9a-fA-F]{64}$")
+        missing: list[str] = []
+        for row in self.tasks(mission_id):
+            if row["status"] != TaskState.VERIFIED.value:
+                continue
+            required = bool(row["inspection_required"])
+            if not required and manifest_path.is_dir():
+                for f in manifest_path.glob("*.json"):
+                    try:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("mission_id") not in (None, mission_id):
+                        continue
+                    if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
+                        required = True
+                        break
+            if not required:
+                continue
+            rows = self._con.execute(
+                "SELECT e.sha256, e.source, e.fencing_token FROM evidence e "
+                "JOIN runs r ON r.run_id = e.run_id "
+                "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
+                "AND e.run_id IS NOT NULL AND r.mission_id=? AND r.task_id=e.task_id "
+                "AND r.status='EXITED'",
+                (row["task_id"], mission_id, mission_id)).fetchall()
+            valid = False
+            for ev in rows:
+                sha = ev["sha256"]
+                source = ev["source"]
+                if ev["fencing_token"] is None:
+                    continue
+                if not isinstance(sha, str) or not sha_ok.match(sha):
+                    continue
+                if not isinstance(source, str) or not source.startswith("rea:"):
+                    continue
+                valid = True
+                break
+            if not valid:
+                missing.append(row["task_id"])
+        return missing
+
+    def reconcile(self, mission_id: str, actor: str = "runner",
+                  evidence_dir: str | Path | None = None) -> tuple[str, list[str]]:
         """Final reconciliation against the requirement manifest."""
         with self.immediate():
             m = self.get_mission(mission_id)
@@ -1138,6 +1201,17 @@ class MissionStore:
                             detail="belum final: " + ",".join(resumable))
                 return "INCOMPLETE", resumable
             ok, pending = mission_may_complete(required)
+            if ok:
+                # R5-V1 (F-03): a mission that requires an inspection never
+                # becomes COMPLETED without valid persisted inspection evidence.
+                # Stay in RECONCILING and name the gap; a later reconcile after
+                # the evidence exists completes normally.
+                gaps = self.missing_required_inspections(mission_id, evidence_dir)
+                if gaps:
+                    self._event("reconciliation", actor, mission_id=mission_id,
+                                to=MissionState.RECONCILING,
+                                detail="required inspection belum lengkap: " + ",".join(gaps))
+                    return "BLOCKED", gaps
             final = MissionState.COMPLETED if ok else MissionState.FAILED
             self._con.execute("UPDATE missions SET status=?, updated_at=?, reconciled_at=?, "
                               "completed_at=? WHERE mission_id=?",

@@ -1,0 +1,347 @@
+"""R5-V1 verification integrity: F-02, F-03 and the FAILED claim C3.
+
+One shared gate (MissionStore.missing_required_inspections) decides every
+finalization path: a mission that REQUIRES an inspection is never reported
+COMPLETED, and never gets a mission report, without valid persisted evidence.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from hor.cli import main  # noqa: E402
+from hor.mission.runner import MissionRunner, RunnerResult  # noqa: E402
+from hor.mission.states import MissionState  # noqa: E402
+from hor.mission.store import MissionStore, RunFacts  # noqa: E402
+from hor.mission.worker import WorkerKind  # noqa: E402
+
+VALID_SHA = "a" * 64
+
+
+class _NullAdapter:
+    """No worker is spawned: these tests never dispatch through the adapter."""
+    kind = WorkerKind.OMP
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="r5v1_"))
+        self.db = self.ws / "m.db"
+        self.store = MissionStore(self.db)
+        self.mid = self.store.create_mission("m", str(self.ws))
+
+    def tearDown(self):
+        try:
+            self.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def runner(self):
+        return MissionRunner(self.store, _NullAdapter(), str(self.ws), None, "hrt/x",
+                             acceptance="deterministic",
+                             evidence_dir=str(self.ws / "evidence"))
+
+    def running_mission(self, *tasks):
+        """Create tasks (dicts accepted by add_task) and move the mission RUNNING."""
+        self.store.mission_to(self.mid, MissionState.RUNNING, "owner", "tes")
+        for i, t in enumerate(tasks):
+            self.store.add_task(self.mid, t["task_id"], t["task_id"],
+                                t.get("instruction", f"kerjakan {t['task_id']}"),
+                                manifest_pos=i,
+                                expected_content=t.get("expected_content"),
+                                inspection_required=t.get("inspection_required", False))
+
+    def verified_task(self, tid, inspection_required=False):
+        """Drive one task to VERIFIED through the real store lifecycle."""
+        if self.store.get_mission(self.mid)["status"] != "RUNNING":
+            self.store.mission_to(self.mid, MissionState.RUNNING, "owner", "tes")
+        exists = self.store._con.execute(
+            "SELECT 1 FROM tasks WHERE task_id=?", (tid,)).fetchone()
+        if not exists:
+            self.store.add_task(self.mid, tid, tid, f"tulis {tid}.txt",
+                                inspection_required=inspection_required,
+                                expected_content=f"{tid}:isi")
+        c = self.store.claim(tid, owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 100, 1000)
+        art = self.ws / f"{tid}.txt"
+        art.write_text(f"{tid}:isi", encoding="utf-8")
+        self.store.finish_run(c.run_id, c.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach(tid, c.run_id, c.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        return c
+
+    def report_path(self):
+        return self.ws / "evidence" / f"mission-report-{self.mid[:8]}.json"
+
+
+class FinalizationGateTests(Base):
+    def test_mission_without_inspection_required_completes_with_report(self):
+        self.running_mission({"task_id": "A"})
+        self.verified_task("A")
+        res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
+        self.assertEqual(res.status, "COMPLETED")
+        self.assertTrue(self.report_path().is_file())
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_required_inspection_with_valid_evidence_completes(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
+        self.assertEqual(res.status, "COMPLETED")
+        self.assertTrue(self.report_path().is_file())
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_missing_evidence_blocks_normal_path_without_report(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertIn("A", res.reason)
+        self.assertFalse(self.report_path().exists())
+        self.assertNotEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RECONCILING")
+
+    def test_missing_evidence_blocks_fast_path_without_report(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        # Simulate a legacy DB where the mission was already persisted COMPLETED.
+        self.store._con.execute("UPDATE missions SET status='COMPLETED' WHERE mission_id=?",
+                                (self.mid,))
+        res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertFalse(self.report_path().exists())
+
+
+class EvidenceValidityTests(Base):
+    """VI-03/VI-04: evidence must be bound, finished, hashed, rea:-sourced, fenced."""
+
+    def _gate_with_row(self, sha, source, fencing_token):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store._con.execute(
+            "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,"
+            "source,fencing_token,created_at,note) VALUES ('e1','A',?,?,'rea_inspection','p',?,?,?,"
+            "'2026-01-01T00:00:00Z',NULL)",
+            (c.run_id, self.mid, sha, source, fencing_token))
+        self.store._con.commit()
+        return self.runner()._missing_required_inspections(self.mid)
+
+    def test_bad_sha256_fails_closed(self):
+        self.assertEqual(self._gate_with_row("s", "rea:inspect_artifact", 1), ["A"])
+
+    def test_short_sha256_fails_closed(self):
+        self.assertEqual(self._gate_with_row("a" * 63, "rea:inspect_artifact", 1), ["A"])
+
+    def test_source_not_rea_prefix_fails_closed(self):
+        self.assertEqual(self._gate_with_row(VALID_SHA, "rea", 1), ["A"])
+
+    def test_missing_fencing_token_fails_closed(self):
+        self.assertEqual(self._gate_with_row(VALID_SHA, "rea:inspect_artifact", None), ["A"])
+
+    def test_valid_row_passes_the_gate(self):
+        self.assertEqual(self._gate_with_row(VALID_SHA, "rea:inspect_artifact", 1), [])
+
+    def _verified_other_task(self, tid):
+        """Drive another task of the same mission to VERIFIED (with its run EXITED)."""
+        self.store.add_task(self.mid, tid, tid, f"tulis {tid}.txt",
+                            expected_content=f"{tid}:isi")
+        cb = self.store.claim(tid, owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(cb.run_id, cb.fencing_token)
+        self.store.record_identity(cb.run_id, cb.fencing_token, 101, 1001)
+        art = self.ws / f"{tid}.txt"
+        art.write_text(f"{tid}:isi", encoding="utf-8")
+        self.store.finish_run(cb.run_id, cb.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach(tid, cb.run_id, cb.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        return cb
+
+    def test_evidence_of_another_task_does_not_satisfy(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        cb = self._verified_other_task("B")
+        self.store.add_evidence(cb.run_id, cb.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
+
+    def test_evidence_on_another_run_of_same_task_not_exited_fails_closed(self):
+        """Evidence attached to an earlier, non-EXITED run of the same task."""
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        # run 1: claimed, never finished (not EXITED); valid-looking evidence on it.
+        c1 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c1.run_id, c1.fencing_token)
+        self.store.record_identity(c1.run_id, c1.fencing_token, 100, 1000)
+        self.store.add_evidence(c1.run_id, c1.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        # Close run 1 as ABORTED and put the task back to PENDING so run 2 can verify it.
+        self.store._con.execute("UPDATE runs SET status='ABORTED' WHERE run_id=?",
+                                (c1.run_id,))
+        self.store._con.execute("DELETE FROM leases WHERE task_id='A'")
+        self.store._con.execute(
+            "UPDATE tasks SET status='PENDING', attempts=0 WHERE task_id='A'")
+        self.store._con.commit()
+        # run 2: the real lifecycle that reaches VERIFIED.
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c2.run_id, c2.fencing_token)
+        self.store.record_identity(c2.run_id, c2.fencing_token, 101, 1001)
+        art = self.ws / "A.txt"
+        art.write_text("A:isi", encoding="utf-8")
+        self.store.finish_run(c2.run_id, c2.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach("A", c2.run_id, c2.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        self.assertEqual(self.store.get_task("A")["status"], "VERIFIED")
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
+
+    def test_foreign_mission_evidence_does_not_satisfy(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        other = self.store.create_mission("other", str(self.ws))
+        self.store.add_task(other, "Z", "Z", "x")
+        self.store.mission_to(other, MissionState.RUNNING, "owner", "tes")
+        cz = self.store.claim("Z", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(cz.run_id, cz.fencing_token)
+        self.store.record_identity(cz.run_id, cz.fencing_token, 103, 1003)
+        self.store.finish_run(cz.run_id, cz.fencing_token,
+                              RunFacts(0, True, "stop", answer="ok"))
+        self.store.add_evidence(cz.run_id, cz.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
+
+
+class FastPathTests(Base):
+    def test_already_completed_mission_without_evidence_blocks_and_no_report(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        self.store._con.execute("UPDATE missions SET status='COMPLETED' WHERE mission_id=?",
+                                (self.mid,))
+        res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
+        self.assertEqual(res.status, "BLOCKED")
+        self.assertIn("A", res.reason)
+        self.assertFalse(self.report_path().exists())
+
+
+class ReconcileGateTests(Base):
+    def test_reconcile_blocks_then_completes_after_evidence(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        verdict, gaps = self.store.reconcile(self.mid)
+        self.assertEqual((verdict, gaps), ("BLOCKED", ["A"]))
+        self.assertNotEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RECONCILING")
+        detail = self.store._con.execute(
+            "SELECT detail FROM events WHERE kind='reconciliation' ORDER BY event_id DESC"
+        ).fetchone()[0]
+        self.assertIn("A", detail)
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        verdict, pending = self.store.reconcile(self.mid)
+        self.assertEqual(verdict, "COMPLETED")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+
+class RestartTests(Base):
+    def test_gate_result_unchanged_after_restart(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
+        self.store.close()
+        self.store = MissionStore(self.db)
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.store.close()
+        self.store = MissionStore(self.db)
+        self.assertEqual(self.runner()._missing_required_inspections(self.mid), [])
+
+
+class InspectorFailureTests(Base):
+    def test_inspector_failure_still_refuses_task(self):
+        self.running_mission({"task_id": "A", "inspection_required": True,
+                              "expected_content": "A:alpha"})
+        r = self.runner()
+        r.register_artifact("A", str(self.ws / "A.txt"), expected_content="A:alpha")
+        c = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        r._persist_manifest(c)
+        self.store.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        self.store.record_identity(c.run_id, c.fencing_token, 1, 1)
+        self.store.mark_run_facts(c.run_id, c.fencing_token,
+                                  RunFacts(exit_code=0, agent_end=True,
+                                           final_stop_reason="stop", answer="ok"))
+        (self.ws / "A.txt").write_text("A:alpha", encoding="utf-8")
+        r.inspection_required = {"A"}
+
+        def failing_inspector(tid, art, ctx):
+            raise RuntimeError("REA tidak tersedia")
+
+        r.inspector = failing_inspector
+        rr = RunnerResult(mission_id=self.mid, status="x")
+        r._verify(rr, "A", c)
+        self.assertNotEqual(self.store.get_task("A")["status"], "VERIFIED")
+        self.assertEqual(self.store.get_task("A")["status"], "PARTIAL")
+
+
+class CliGateTests(unittest.TestCase):
+    def _mission(self):
+        ws = Path(tempfile.mkdtemp(prefix="r5v1cli_"))
+        db = ws / "m.db"
+        st = MissionStore(db)
+        mid = st.create_mission("m", str(ws))
+        st.mission_to(mid, MissionState.RUNNING, "owner", "tes")
+        st.add_task(mid, "A", "A", "tulis A.txt", inspection_required=True,
+                    expected_content="A:isi")
+        c = st.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        st.mark_dispatch_attempted(c.run_id, c.fencing_token)
+        st.record_identity(c.run_id, c.fencing_token, 100, 1000)
+        art = ws / "A.txt"
+        art.write_text("A:isi", encoding="utf-8")
+        st.finish_run(c.run_id, c.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        st.verify_and_attach("A", c.run_id, c.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        st.close()
+        return mid, ws, db
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_blocked_mission_exits_refused_and_status_shows_reconciling(self):
+        mid, ws, db = self._mission()
+        code, _out, _err = self._cli(["mission", "start", "--mission-id", mid,
+                                      "--database", str(db), "--max-tasks", "5",
+                                      "--deadline", "60"])
+        self.assertEqual(code, 2)
+        self.assertFalse((ws / "evidence" / f"mission-report-{mid[:8]}.json").exists())
+        code, out, _err = self._cli(["mission", "status", "--mission-id", mid,
+                                     "--database", str(db)])
+        self.assertEqual(code, 0)
+        self.assertIn("RECONCILING", out)
+        self.assertNotIn("COMPLETED", out)
+        # A later resume is also refused (still RECONCILING, gate unsatisfied).
+        code, _out, _err = self._cli(["mission", "resume", "--mission-id", mid,
+                                      "--database", str(db), "--max-tasks", "5",
+                                      "--deadline", "60"])
+        self.assertEqual(code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
