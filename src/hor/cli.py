@@ -445,6 +445,35 @@ def cmd_stop(args) -> int:
     return _lifecycle(args, MissionState.STOPPED)
 
 
+def cmd_reconcile(args) -> int:
+    """Finalisasi lewat gerbang yang sama dengan runner (MissionStore.reconcile).
+
+    verdict dari store adalah sumber kebenaran: tidak ditafsirkan ulang dan
+    StoreError tidak ditangkap di sini (main() memetakannya ke EXIT_REFUSED).
+    Exit 0 hanya bila mission benar-benar selesai.
+    """
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        ws = Path(m["workspace"])
+        if not ws.is_dir():
+            raise CliError(f"workspace mission tidak ada: {ws}")
+        verdict, pending = store.reconcile(
+            args.mission_id, actor="owner", evidence_dir=str(ws / "evidence"))
+        m = _mission(store, args.mission_id)
+    finally:
+        store.close()
+    gaps = list(pending or [])
+    human = [f"mission {m['mission_id']}  {m['status']}",
+             f"  verdict: {verdict}"]
+    if gaps:
+        human.append("  gap: " + ", ".join(gaps))
+    _emit(args, "\n".join(human),
+          {"mission_id": m["mission_id"], "status": m["status"],
+           "verdict": verdict, "gaps": gaps})
+    return EXIT_OK if verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS") else EXIT_REFUSED
+
+
 def cmd_resolve(args) -> int:
     """Keputusan pemilik atas satu run yang sudah EXITED (rearm/cancel/accept-partial).
 
@@ -671,7 +700,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, fn, extra in (("start", cmd_start, True), ("status", cmd_status, False),
                             ("pause", cmd_pause, False), ("resume", cmd_resume, True),
                             ("stop", cmd_stop, False), ("report", cmd_report, False),
-                            ("inspect", cmd_inspect, False)):
+                            ("inspect", cmd_inspect, False),
+                            ("reconcile", cmd_reconcile, False)):
         sp = msub.add_parser(name)
         common(sp)
         sp.add_argument("--reason", default="diminta owner")
@@ -702,7 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "mission" and not hasattr(args, "func"):
-        print(f"gunakan: {prog_name()} mission {{create,start,status,pause,resume,stop,report,inspect}}",
+        print(f"gunakan: {prog_name()} mission {{create,start,status,pause,resume,stop,report,inspect,reconcile}}",
               file=sys.stderr)
         return EXIT_USAGE
     try:

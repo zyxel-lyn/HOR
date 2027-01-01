@@ -512,5 +512,63 @@ class EvidenceFencingBindingTests(Base):
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
 
 
+class CliReconcileVerbTests(Base):
+    """WP-C: `mission reconcile` memakai store.reconcile, gerbang yang sama."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _reconciling(self, inspection_required=True):
+        self.running_mission({"task_id": "A", "inspection_required": inspection_required})
+        c = self.verified_task("A", inspection_required=inspection_required)
+        self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
+        return c
+
+    def _reconcile(self):
+        return self._cli(["mission", "reconcile", "--mission-id", self.mid,
+                          "--database", str(self.db)])
+
+    def test_reconcile_cli_reports_gap_and_refuses(self):
+        self._reconciling()
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RECONCILING")
+        self.assertIn("gap: A", out)
+
+    def test_reconcile_cli_completes_with_valid_evidence(self):
+        c = self._reconciling()
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+        self.assertIn("COMPLETED", out)
+
+    def test_reconcile_cli_is_idempotent_on_terminal_mission(self):
+        c = self._reconciling()
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        code, _out, _err = self._reconcile()
+        self.assertEqual(code, 0)
+        sql = "SELECT COUNT(*) FROM events WHERE mission_id=? AND kind='transition'"
+        before = self.store._con.execute(sql, (self.mid,)).fetchone()[0]
+        code, _out, _err = self._reconcile()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+        after = self.store._con.execute(sql, (self.mid,)).fetchone()[0]
+        self.assertEqual(after, before)
+
+    def test_reconcile_cli_completes_mission_without_inspection_requirement(self):
+        self.running_mission({"task_id": "A"})
+        self.verified_task("A")
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+        self.assertIn("COMPLETED", out)
+
+
 if __name__ == "__main__":
     unittest.main()
