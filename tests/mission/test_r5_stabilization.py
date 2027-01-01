@@ -260,8 +260,8 @@ class B26InspectionPolicyTests(TxnBase):
         mid = self.store.create_mission_with_tasks("g5", self.tmp, [
             {"task_id": "A", "instruction": "x", "inspection_required": True}])
         c = self._verified("A")
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                "a" * 64, "rea:inspect_artifact", note="ok")
+        from tests.mission.rea_fixture import add_valid_evidence
+        add_valid_evidence(self.store, self.tmp, c)
         r = MissionRunner(self.store, _NullAdapter(), self.tmp, None, "hrt/x",
                           evidence_dir=os.path.join(self.tmp, "ev"))
         self.assertEqual(r._missing_required_inspections(mid), [])

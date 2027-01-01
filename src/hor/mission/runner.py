@@ -25,7 +25,8 @@ from typing import Callable, Protocol
 
 from .selection import TaskView, select_next
 from .states import MissionState, TaskState
-from .store import BudgetExhausted, Claim, ClaimContention, MissionStore, RunFacts
+from .store import (BudgetExhausted, Claim, ClaimContention, MissionStore, RunFacts,
+                    format_inspection_gaps)
 from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
 from .verify import Reviewer, VerificationRequest, machine_verify
@@ -136,10 +137,10 @@ class MissionRunner:
             # R5-V1 (F-02/C3): the shared gate still runs before ANY report is
             # written: a mission that requires an inspection is never reported
             # COMPLETED without its valid persisted evidence.
-            missing = self._missing_required_inspections(mission_id)
-            if missing:
+            gaps = self._inspection_gaps(mission_id)
+            if gaps:
                 res.status = "BLOCKED"
-                res.reason = "required inspection belum lengkap: " + ",".join(missing)
+                res.reason = "required inspection belum lengkap: " + format_inspection_gaps(gaps)
                 return res
             res.status = "COMPLETED"
             res.report_path = self._write_report(res)
@@ -362,10 +363,10 @@ class MissionRunner:
         verdict, pending = self.store.reconcile(mission_id, evidence_dir=self.evidence_dir)
         # R5-V1 (F-02/F-03): one shared gate decides finalization. Gaps mean
         # BLOCKED and no report, whatever verdict reconcile returned.
-        gate_gaps = self._missing_required_inspections(mission_id)
+        gate_gaps = self._inspection_gaps(mission_id)
         if gate_gaps:
             res.status = "BLOCKED"
-            res.reason = "required inspection belum lengkap: " + ",".join(gate_gaps)
+            res.reason = "required inspection belum lengkap: " + format_inspection_gaps(gate_gaps)
             return res
         if res.material_failure and verdict not in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS",
                                                     "FAILED"):
@@ -486,94 +487,14 @@ class MissionRunner:
         Every required identity is REQUIRED: a missing field is a refusal, not a
         field that is skipped. Nothing is invented on REA's behalf.
         """
-        import hashlib
-        import re
+        from .inspection_evidence import inspection_problem
 
-        if not isinstance(inspection, dict):
-            return "bukan object"
-        required = ("evidence_id", "inspection_result", "task_id", "mission_id", "run_id",
-                    "fencing_token", "inspector", "operation", "subject_path", "subject_sha256")
-        missing = [f for f in required if inspection.get(f) in (None, "")]
-        if missing:
-            return f"field wajib hilang: {','.join(missing)}"
-        result = str(inspection["inspection_result"]).lower()
-        if result not in ("ok", "success", "passed", "complete", "complete-within-view"):
-            return f"hasil inspeksi bukan keberhasilan ({result})"
-        if inspection["inspector"] != "rea":
-            return f"inspector bukan rea ({inspection['inspector']!r})"
-        if str(inspection["operation"]) != "inspect_artifact":
-            return f"operation bukan inspect_artifact ({inspection['operation']!r})"
-        if inspection["task_id"] != tid:
-            return f"task_id tidak cocok ({inspection['task_id']!r} != {tid!r})"
-        for field, want in (("mission_id", claim.mission_id), ("run_id", claim.run_id),
-                            ("fencing_token", claim.fencing_token)):
-            if str(inspection[field]) != str(want):
-                return f"{field} tidak cocok ({inspection[field]!r} != {want!r})"
-        sha = inspection["subject_sha256"]
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
-            return "subject_sha256 bukan SHA-256 heksadesimal 64 karakter"
-        known = {verdict.artifact_sha256} | set(self.store.accepted_hashes(tid))
-        if sha.lower() in known:
-            return "subject hash sama dengan artefak/hash yang sudah diterima: evidence stale atau reused"
-        subject = Path(str(inspection["subject_path"]))
-        try:
-            subject.resolve().relative_to(Path(self.workspace).resolve())
-        except ValueError:
-            return "subject di luar workspace"
-        ev_root = Path(self.evidence_dir).resolve()
-        try:
-            subject.resolve().relative_to(ev_root)
-            return "subject berada di folder evidence, bukan artefak target"
-        except ValueError:
-            pass
-        if subject.resolve() == Path(artifact).resolve():
-            return "subject adalah artefak task itu sendiri, bukan pemeriksaan independen"
-        # Membership: the subject manifest must contain exactly this artifact.
-        manifest_file = subject / "MANIFEST.json"
-        if not manifest_file.is_file():
-            return "subject tanpa MANIFEST.json: keanggotaan tidak dapat dibuktikan"
-        try:
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return "MANIFEST.json tidak valid"
-        members = manifest.get("members")
-        if not isinstance(members, list) or not members:
-            return "manifest subject tanpa daftar anggota"
-        artifact_sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
-        artifact_size = Path(artifact).stat().st_size
-        # The manifest is a claim, not proof: every listed member must EXIST in
-        # the snapshot with the recorded path, size and SHA-256.
-        listed: dict[str, dict] = {}
-        for m in members:
-            if not isinstance(m, dict) or not m.get("path") or not m.get("sha256"):
-                return "entri manifest subject malformed"
-            listed[str(m["path"]).replace("\\", "/")] = m
-        if not any(m.get("sha256") == artifact_sha and int(m.get("bytes", -1)) == artifact_size
-                   for m in listed.values()):
-            return "artefak tidak ada di dalam subject manifest (keanggotaan tidak terbukti)"
-        actual: dict[str, dict] = {}
-        for f in sorted(subject.rglob("*")):
-            if f.is_file() and f.name != "MANIFEST.json":
-                rel = f.relative_to(subject).as_posix()
-                data = f.read_bytes()
-                actual[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
-        missing = sorted(set(listed) - set(actual))
-        if missing:
-            return f"file di manifest subject HILANG dari snapshot: {missing}"
-        extra = sorted(set(actual) - set(listed))
-        if extra:
-            return f"file di snapshot tidak tercatat di manifest: {extra}"
-        for rel, real in actual.items():
-            want = listed[rel]
-            if real["sha256"] != str(want["sha256"]).lower():
-                return f"isi file BERUBAH: {rel} (manifest {str(want['sha256'])[:12]} != aktual {real['sha256'][:12]})"
-            if int(want.get("bytes", -1)) != real["bytes"]:
-                return f"ukuran file berbeda: {rel} (manifest {want.get('bytes')} != aktual {real['bytes']})"
-        if manifest.get("run_id") not in (None, claim.run_id):
-            return "manifest subject milik run lain"
-        if manifest.get("artifact_sha256") not in (None, artifact_sha):
-            return "hash artefak di manifest berbeda dengan artefak sekarang"
-        return None
+        return inspection_problem(
+            inspection, task_id=tid, artifact=artifact, mission_id=claim.mission_id,
+            run_id=claim.run_id, fencing_token=claim.fencing_token,
+            artifact_sha256=verdict.artifact_sha256,
+            known_hashes=list(self.store.accepted_hashes(tid)),
+            workspace=self.workspace, evidence_dir=self.evidence_dir)
 
     def _reject(self, res: "RunnerResult", tid: str, reason: str) -> None:
         """Record a verification refusal without ever raising past the runner."""
@@ -725,6 +646,10 @@ class MissionRunner:
     def _missing_required_inspections(self, mission_id: str) -> list[str]:
         """Thin delegate: the shared gate lives in MissionStore (R5-V1)."""
         return self.store.missing_required_inspections(mission_id, self.evidence_dir)
+
+    def _inspection_gaps(self, mission_id: str) -> list[tuple[str, str]]:
+        """Shared gate with the fail-closed reason per task (WP-E)."""
+        return self.store.required_inspection_gaps(mission_id, self.evidence_dir)
 
     def _write_report(self, res: RunnerResult) -> str:
         """One durable report built from the WHOLE mission, written atomically."""

@@ -82,6 +82,11 @@ def _parse_ts(value: str) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def format_inspection_gaps(gaps: list[tuple[str, str]]) -> str:
+    """``A (reason), B (reason)`` — task ids kept first, fail-closed reasons visible."""
+    return ", ".join(f"{tid} ({reason})" for tid, reason in gaps)
+
+
 class StoreError(RuntimeError):
     """Raised for store-level contract violations."""
 
@@ -323,10 +328,10 @@ class MissionStore:
                 elif not ok:
                     raise StoreError(f"mission tidak boleh {new.value}: requirement terbuka {pending}")
                 if new in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS):
-                    gaps = self.missing_required_inspections(mission_id, evidence_dir)
+                    gaps = self.required_inspection_gaps(mission_id, evidence_dir)
                     if gaps:
                         raise StoreError(
-                            "required inspection belum lengkap: " + ",".join(gaps))
+                            "required inspection belum lengkap: " + format_inspection_gaps(gaps))
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (new.value, utcnow(), mission_id))
             self._event("transition", actor, mission_id=mission_id, frm=cur, to=new, detail=reason)
@@ -1146,14 +1151,24 @@ class MissionStore:
         attempt raises the counter) and never a live lease (the lease is gone
         before REA attaches evidence). Unreadable or foreign manifests are
         skipped and never lower the gate.
+
+        WP-E: the evidence is also verified against disk (``note`` JSON,
+        subject snapshot, MANIFEST.json, members, artifact hash and optional
+        membership_digest); a missing, unreadable or inconsistent snapshot is
+        a gap with a reportable reason (see ``required_inspection_gaps``).
         """
+        return [tid for tid, _reason in self.required_inspection_gaps(mission_id, evidence_dir)]
+
+    def required_inspection_gaps(self, mission_id: str,
+                                 evidence_dir: str | Path | None = None) -> list[tuple[str, str]]:
+        """``missing_required_inspections`` with the fail-closed reason per task."""
         import re as _re
 
         if evidence_dir is None:
             evidence_dir = Path(self.get_mission(mission_id)["workspace"]) / "evidence"
         manifest_path = Path(evidence_dir) / "manifests"
         sha_ok = _re.compile(r"^[0-9a-fA-F]{64}$")
-        missing: list[str] = []
+        missing: list[tuple[str, str]] = []
         for row in self.tasks(mission_id):
             if row["status"] != TaskState.VERIFIED.value:
                 continue
@@ -1177,7 +1192,11 @@ class MissionStore:
             # task's verification record points at. Inner joins make a missing
             # verification row or a NULL verifications.run_id a GAP.
             rows = self._con.execute(
-                "SELECT e.sha256, e.source, e.fencing_token FROM evidence e "
+                "SELECT e.sha256, e.source, e.fencing_token, e.note, "
+                "e.run_id AS ev_run_id, v.artifact_sha256 AS verified_sha256, "
+                "t.artifact_path, t.artifact_sha256 AS task_artifact_sha256, "
+                "r.run_id AS run_run_id, r.fencing_token AS run_token "
+                "FROM evidence e "
                 "JOIN tasks t ON t.task_id = e.task_id "
                 "JOIN verifications v ON v.verification_id = t.verification_id "
                 "JOIN runs r ON r.run_id = v.run_id "
@@ -1188,20 +1207,58 @@ class MissionStore:
                 "AND r.status='EXITED' AND e.fencing_token = r.fencing_token",
                 (row["task_id"], mission_id, mission_id)).fetchall()
             valid = False
+            reason = "tidak ada evidence rea_inspection yang terikat ke run VERIFIED"
+            workspace = str(self.get_mission(mission_id)["workspace"])
             for ev in rows:
                 sha = ev["sha256"]
                 source = ev["source"]
                 if ev["fencing_token"] is None:
+                    reason = "evidence rea_inspection tanpa fencing token"
                     continue
                 if not isinstance(sha, str) or not sha_ok.match(sha):
+                    reason = "sha256 evidence bukan 64-hex"
                     continue
                 if not isinstance(source, str) or not source.startswith("rea:"):
+                    reason = "source evidence bukan rea:*"
+                    continue
+                problem = self._inspection_evidence_problem(
+                    ev, row["task_id"], workspace, evidence_dir)
+                if problem is not None:
+                    reason = problem
                     continue
                 valid = True
                 break
             if not valid:
-                missing.append(row["task_id"])
+                missing.append((row["task_id"], reason))
         return missing
+
+    def _inspection_evidence_problem(self, ev, task_id: str, workspace: str,
+                                     evidence_dir) -> str | None:
+        """WP-E: verify one persisted rea_inspection row against disk.
+
+        ``note`` is the inspection JSON; the subject snapshot it names must be
+        present, intact and match the artifact NOW (fail-closed with a reason).
+        """
+        from .inspection_evidence import inspection_problem
+        note = ev["note"]
+        if not isinstance(note, str) or not note.strip():
+            return "note evidence kosong"
+        try:
+            inspection = json.loads(note)
+        except ValueError:
+            return "note bukan JSON yang valid"
+        artifact = ev["artifact_path"]
+        if not artifact:
+            return "artefak task tidak tercatat"
+        return inspection_problem(
+            inspection, task_id=task_id, artifact=artifact,
+            mission_id=self.get_task(task_id)["mission_id"],
+            run_id=ev["run_run_id"], fencing_token=ev["run_token"],
+            artifact_sha256=ev["task_artifact_sha256"] or ev["verified_sha256"],
+            known_hashes=[r[0] for r in self._con.execute(
+                "SELECT sha256 FROM evidence WHERE task_id=? AND kind='artifact' "
+                "AND sha256 IS NOT NULL", (task_id,))],
+            workspace=workspace, evidence_dir=str(evidence_dir))
 
     def reconcile(self, mission_id: str, actor: str = "runner",
                   evidence_dir: str | Path | None = None) -> tuple[str, list[str]]:
@@ -1235,11 +1292,13 @@ class MissionStore:
                 # becomes COMPLETED without valid persisted inspection evidence.
                 # Stay in RECONCILING and name the gap; a later reconcile after
                 # the evidence exists completes normally.
-                gaps = self.missing_required_inspections(mission_id, evidence_dir)
+                gap_pairs = self.required_inspection_gaps(mission_id, evidence_dir)
+                gaps = [tid for tid, _reason in gap_pairs]
                 if gaps:
                     self._event("reconciliation", actor, mission_id=mission_id,
                                 to=MissionState.RECONCILING,
-                                detail="required inspection belum lengkap: " + ",".join(gaps))
+                                detail="required inspection belum lengkap: "
+                                       + format_inspection_gaps(gap_pairs))
                     return "BLOCKED", gaps
             final = MissionState.COMPLETED if ok else MissionState.FAILED
             self._con.execute("UPDATE missions SET status=?, updated_at=?, reconciled_at=?, "

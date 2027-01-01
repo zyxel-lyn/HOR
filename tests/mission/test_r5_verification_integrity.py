@@ -22,6 +22,7 @@ from hor.mission.runner import MissionRunner, RunnerResult  # noqa: E402
 from hor.mission.states import MissionState  # noqa: E402
 from hor.mission.store import MissionStore, RunFacts, StoreError  # noqa: E402
 from hor.mission.worker import WorkerKind  # noqa: E402
+from tests.mission.rea_fixture import add_valid_evidence, make_subject  # noqa: E402
 
 VALID_SHA = "a" * 64
 
@@ -97,8 +98,7 @@ class FinalizationGateTests(Base):
     def test_required_inspection_with_valid_evidence_completes(self):
         self.running_mission({"task_id": "A", "inspection_required": True})
         c = self.verified_task("A", inspection_required=True)
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         res = self.runner().run(self.mid, max_tasks=5, deadline_s=60)
         self.assertEqual(res.status, "COMPLETED")
         self.assertTrue(self.report_path().is_file())
@@ -131,11 +131,18 @@ class EvidenceValidityTests(Base):
     def _gate_with_row(self, sha, source, fencing_token):
         self.running_mission({"task_id": "A", "inspection_required": True})
         c = self.verified_task("A", inspection_required=True)
+        # WP-E fixture: a REAL subject snapshot; VALID_SHA is the "valid" sentinel
+        # replaced by the snapshot's own membership digest.
+        note = make_subject(self.ws, c.run_id, str(self.ws / "A.txt"), task_id="A",
+                            fencing_token=c.fencing_token)
+        note["mission_id"] = self.mid
+        row_sha = note["subject_sha256"] if sha == VALID_SHA else sha
         self.store._con.execute(
             "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,"
-            "source,fencing_token,created_at,note) VALUES ('e1','A',?,?,'rea_inspection','p',?,?,?,"
-            "'2026-01-01T00:00:00Z',NULL)",
-            (c.run_id, self.mid, sha, source, fencing_token))
+            "source,fencing_token,created_at,note) VALUES ('e1','A',?,?,'rea_inspection',?,"
+            "?,?,?,'2026-01-01T00:00:00Z',?)",
+            (c.run_id, self.mid, note["artifact_path"], row_sha, source, fencing_token,
+             json.dumps(note)))
         self.store._con.commit()
         return self.runner()._missing_required_inspections(self.mid)
 
@@ -174,8 +181,7 @@ class EvidenceValidityTests(Base):
         self.running_mission({"task_id": "A", "inspection_required": True})
         self.verified_task("A", inspection_required=True)
         cb = self._verified_other_task("B")
-        self.store.add_evidence(cb.run_id, cb.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, cb)
         self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
 
     def test_evidence_on_another_run_of_same_task_not_exited_fails_closed(self):
@@ -185,8 +191,8 @@ class EvidenceValidityTests(Base):
         c1 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
         self.store.mark_dispatch_attempted(c1.run_id, c1.fencing_token)
         self.store.record_identity(c1.run_id, c1.fencing_token, 100, 1000)
-        self.store.add_evidence(c1.run_id, c1.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        (self.ws / "A.txt").write_text("A:isi", encoding="utf-8")
+        add_valid_evidence(self.store, self.ws, c1)
         # Close run 1 as ABORTED and put the task back to PENDING so run 2 can verify it.
         self.store._con.execute("UPDATE runs SET status='ABORTED' WHERE run_id=?",
                                 (c1.run_id,))
@@ -219,8 +225,8 @@ class EvidenceValidityTests(Base):
         self.store.record_identity(cz.run_id, cz.fencing_token, 103, 1003)
         self.store.finish_run(cz.run_id, cz.fencing_token,
                               RunFacts(0, True, "stop", answer="ok"))
-        self.store.add_evidence(cz.run_id, cz.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        (self.ws / "Z.txt").write_text("Z:isi", encoding="utf-8")
+        add_valid_evidence(self.store, self.ws, cz)
         self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
 
 
@@ -248,8 +254,7 @@ class ReconcileGateTests(Base):
             "SELECT detail FROM events WHERE kind='reconciliation' ORDER BY event_id DESC"
         ).fetchone()[0]
         self.assertIn("A", detail)
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         verdict, pending = self.store.reconcile(self.mid)
         self.assertEqual(verdict, "COMPLETED")
         self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
@@ -263,8 +268,7 @@ class RestartTests(Base):
         self.store.close()
         self.store = MissionStore(self.db)
         self.assertEqual(self.runner()._missing_required_inspections(self.mid), ["A"])
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.store.close()
         self.store = MissionStore(self.db)
         self.assertEqual(self.runner()._missing_required_inspections(self.mid), [])
@@ -361,8 +365,7 @@ class StoreBoundaryGateTests(Base):
 
     def test_t2_store_mission_to_completed_succeeds_with_valid_evidence(self):
         c = self._reconciling_mission()
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "selesai",
                               evidence_dir=self.ws / "evidence")
         self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
@@ -473,14 +476,12 @@ class EvidenceFencingBindingTests(Base):
         self.verified_task("A", inspection_required=True)
         # Task B has its own verified run and valid REA evidence on that run.
         cb = self.verified_task("B", inspection_required=True)
-        self.store.add_evidence(cb.run_id, cb.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, cb)
         self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
 
     def test_e6_matching_token_satisfies_gate_and_completes_mission(self):
         c = self._required_task()
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
         self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
         self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "selesai",
@@ -507,8 +508,7 @@ class EvidenceFencingBindingTests(Base):
             "machine_ok": True, "semantic_ok": True, "verifier": "rev",
             "artifact_path": str(art),
             "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
-        self.store.add_evidence(c2.run_id, c2.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c2)
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
 
 
@@ -530,8 +530,8 @@ class AttemptBindingTests(Base):
         self.store.finish_run(c1.run_id, c1.fencing_token,
                               RunFacts(0, True, "stop", answer="ok"))
         # Evidence on attempt 1: its own EXITED run, its own token.
-        self.store.add_evidence(c1.run_id, c1.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        (self.ws / "A.txt").write_text("A:isi", encoding="utf-8")
+        add_valid_evidence(self.store, self.ws, c1)
         # Attempt 1 is superseded: the task is claimed again and VERIFIED there.
         self.store._con.execute("UPDATE tasks SET status='READY' WHERE task_id='A'")
         self.store._con.commit()
@@ -552,15 +552,13 @@ class AttemptBindingTests(Base):
         _c1, c2 = self._superseded_then_verified()
         self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
         # Evidence on the run that actually underlies VERIFIED satisfies it.
-        self.store.add_evidence(c2.run_id, c2.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c2)
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
 
     def test_e8_missing_verification_row_is_a_gap(self):
         self.running_mission({"task_id": "A", "inspection_required": True})
         c = self.verified_task("A", inspection_required=True)
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
         self.store._con.execute(
             "DELETE FROM verifications WHERE verification_id="
@@ -571,8 +569,7 @@ class AttemptBindingTests(Base):
     def test_e9_null_verification_run_id_is_a_gap(self):
         self.running_mission({"task_id": "A", "inspection_required": True})
         c = self.verified_task("A", inspection_required=True)
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.store._con.execute("UPDATE verifications SET run_id=NULL WHERE task_id='A'")
         self.store._con.commit()
         self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
@@ -580,8 +577,7 @@ class AttemptBindingTests(Base):
     def test_e10_null_task_verification_id_is_a_gap(self):
         self.running_mission({"task_id": "A", "inspection_required": True})
         c = self.verified_task("A", inspection_required=True)
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         self.store._con.execute(
             "UPDATE tasks SET verification_id=NULL WHERE task_id='A'")
         self.store._con.commit()
@@ -616,8 +612,7 @@ class CliReconcileVerbTests(Base):
 
     def test_reconcile_cli_completes_with_valid_evidence(self):
         c = self._reconciling()
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         code, out, _err = self._reconcile()
         self.assertEqual(code, 0)
         self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
@@ -625,8 +620,7 @@ class CliReconcileVerbTests(Base):
 
     def test_reconcile_cli_is_idempotent_on_terminal_mission(self):
         c = self._reconciling()
-        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
-                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        add_valid_evidence(self.store, self.ws, c)
         code, _out, _err = self._reconcile()
         self.assertEqual(code, 0)
         sql = "SELECT COUNT(*) FROM events WHERE mission_id=? AND kind='transition'"
