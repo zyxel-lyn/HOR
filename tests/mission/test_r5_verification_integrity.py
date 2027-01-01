@@ -397,5 +397,120 @@ class StoreBoundaryGateTests(Base):
         self.assertEqual(after, before)
 
 
+class EvidenceFencingBindingTests(Base):
+    """R5-V1 round 2 (B-05): evidence must be bound to its own run's fencing token.
+
+    The authoritative binding is ``e.fencing_token == r.fencing_token`` where
+    ``r`` is the EXITED run the evidence joins on: never
+    ``fencing_counters.last_token`` (a later attempt raises the counter) and
+    never a live lease (REA attaches evidence after the lease is released).
+    """
+
+    def _required_task(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        return self.verified_task("A", inspection_required=True)
+
+    def _insert_raw(self, eid, tid, run_id, token):
+        # add_evidence verifies the token against the run and rejects any
+        # mismatch, so a forged row is inserted with a direct SQL INSERT here.
+        self.store._con.execute(
+            "INSERT INTO evidence (evidence_id,task_id,run_id,mission_id,kind,path,sha256,"
+            "source,fencing_token,created_at,note) VALUES (?,?,?,?,'rea_inspection','p',?,"
+            "'rea:inspect_artifact',?,'2026-01-01T00:00:00Z',NULL)",
+            (eid, tid, run_id, self.mid, VALID_SHA, token))
+        self.store._con.commit()
+
+    def test_e1_wrong_token_does_not_satisfy_gate(self):
+        c = self._required_task()
+        # add_evidence would reject this token; direct INSERT simulates a
+        # persisted row whose token is not its run's.
+        self._insert_raw("e1", "A", c.run_id, c.fencing_token + 1)
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e2_zero_token_does_not_satisfy_gate(self):
+        c = self._required_task()
+        self._insert_raw("e2", "A", c.run_id, 0)
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e2b_negative_token_does_not_satisfy_gate(self):
+        c = self._required_task()
+        self._insert_raw("e2b", "A", c.run_id, -1)
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e3_null_token_does_not_satisfy_gate(self):
+        c = self._required_task()
+        self._insert_raw("e3", "A", c.run_id, None)
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e4_stale_token_from_earlier_attempt_does_not_satisfy_gate(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        # Attempt 1: claimed (token 1), then aborted and its lease released.
+        c1 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c1.run_id, c1.fencing_token)
+        self.store.record_identity(c1.run_id, c1.fencing_token, 100, 1000)
+        self.store._con.execute("UPDATE runs SET status='ABORTED' WHERE run_id=?", (c1.run_id,))
+        self.store._con.execute("DELETE FROM leases WHERE task_id='A'")
+        self.store._con.execute("UPDATE tasks SET status='PENDING', attempts=0 WHERE task_id='A'")
+        self.store._con.commit()
+        # Attempt 2: claimed (token 2) and driven to VERIFIED.
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c2.run_id, c2.fencing_token)
+        self.store.record_identity(c2.run_id, c2.fencing_token, 101, 1001)
+        art = self.ws / "A.txt"
+        art.write_text("A:isi", encoding="utf-8")
+        self.store.finish_run(c2.run_id, c2.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach("A", c2.run_id, c2.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        self.assertNotEqual(c1.fencing_token, c2.fencing_token)
+        # Evidence on the second run carries the FIRST run's (stale) token.
+        self._insert_raw("e4", "A", c2.run_id, c1.fencing_token)
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e5_evidence_of_another_task_run_does_not_satisfy_gate(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        # Task B has its own verified run and valid REA evidence on that run.
+        cb = self.verified_task("B", inspection_required=True)
+        self.store.add_evidence(cb.run_id, cb.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e6_matching_token_satisfies_gate_and_completes_mission(self):
+        c = self._required_task()
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), [])
+        self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
+        self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "selesai",
+                              evidence_dir=self.ws / "evidence")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_e6b_two_claim_run_with_its_own_token_still_satisfies_gate(self):
+        """VI-06: a task claimed more than once keeps working with its own token."""
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c1 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c1.run_id, c1.fencing_token)
+        self.store.record_identity(c1.run_id, c1.fencing_token, 100, 1000)
+        self.store._con.execute("UPDATE runs SET status='ABORTED' WHERE run_id=?", (c1.run_id,))
+        self.store._con.execute("DELETE FROM leases WHERE task_id='A'")
+        self.store._con.execute("UPDATE tasks SET status='PENDING', attempts=0 WHERE task_id='A'")
+        self.store._con.commit()
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c2.run_id, c2.fencing_token)
+        self.store.record_identity(c2.run_id, c2.fencing_token, 101, 1001)
+        art = self.ws / "A.txt"
+        art.write_text("A:isi", encoding="utf-8")
+        self.store.finish_run(c2.run_id, c2.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach("A", c2.run_id, c2.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        self.store.add_evidence(c2.run_id, c2.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), [])
+
+
 if __name__ == "__main__":
     unittest.main()

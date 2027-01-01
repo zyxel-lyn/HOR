@@ -1133,8 +1133,12 @@ class MissionStore:
         persisted run manifest can only ADD a requirement, never remove one.
         Evidence counts only when it is bound to this mission, this task and an
         EXITED run of that task/mission, carries a 64-hex sha256, a ``rea:``
-        source and a non-null fencing token. Unreadable or foreign manifests
-        are skipped and never lower the gate.
+        source and a fencing token equal to the token of that run itself
+        (B-05: any non-null integer used to satisfy the gate). The run's own
+        token is the binding, never ``fencing_counters.last_token`` (a later
+        attempt raises the counter) and never a live lease (the lease is gone
+        before REA attaches evidence). Unreadable or foreign manifests are
+        skipped and never lower the gate.
         """
         import re as _re
 
@@ -1167,7 +1171,7 @@ class MissionStore:
                 "JOIN runs r ON r.run_id = e.run_id "
                 "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
                 "AND e.run_id IS NOT NULL AND r.mission_id=? AND r.task_id=e.task_id "
-                "AND r.status='EXITED'",
+                "AND r.status='EXITED' AND e.fencing_token = r.fencing_token",
                 (row["task_id"], mission_id, mission_id)).fetchall()
             valid = False
             for ev in rows:
