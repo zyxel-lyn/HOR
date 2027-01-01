@@ -1131,9 +1131,16 @@ class MissionStore:
         finalization path (runner normal path, runner fast path, reconcile).
         The persistent policy (``tasks.inspection_required``) is the base; a
         persisted run manifest can only ADD a requirement, never remove one.
-        Evidence counts only when it is bound to this mission, this task and an
-        EXITED run of that task/mission, carries a 64-hex sha256, a ``rea:``
-        source and a fencing token equal to the token of that run itself
+        Evidence counts only when it is bound to this mission, this task and the
+        run that ACTUALLY underlies the task's VERIFIED status (WP-D:
+        ``tasks.verification_id`` -> ``verifications.run_id`` ->
+        ``runs.run_id``, and the evidence row's own ``e.run_id = v.run_id``).
+        A missing verification row or a NULL ``v.run_id`` yields no joinable
+        row, which is a GAP (fail-closed); "latest run" or "largest token" is
+        never used as a substitute for the authoritative link. The evidence
+        must be on an EXITED run of that task/mission, carry a 64-hex sha256,
+        a ``rea:`` source and a fencing token equal to the token of that run
+        itself
         (B-05: any non-null integer used to satisfy the gate). The run's own
         token is the binding, never ``fencing_counters.last_token`` (a later
         attempt raises the counter) and never a live lease (the lease is gone
@@ -1166,11 +1173,18 @@ class MissionStore:
                         break
             if not required:
                 continue
+            # WP-D attempt binding: the evidence must belong to the run the
+            # task's verification record points at. Inner joins make a missing
+            # verification row or a NULL verifications.run_id a GAP.
             rows = self._con.execute(
                 "SELECT e.sha256, e.source, e.fencing_token FROM evidence e "
-                "JOIN runs r ON r.run_id = e.run_id "
+                "JOIN tasks t ON t.task_id = e.task_id "
+                "JOIN verifications v ON v.verification_id = t.verification_id "
+                "JOIN runs r ON r.run_id = v.run_id "
                 "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
-                "AND e.run_id IS NOT NULL AND r.mission_id=? AND r.task_id=e.task_id "
+                "AND e.run_id IS NOT NULL AND v.run_id IS NOT NULL "
+                "AND e.run_id = v.run_id AND v.task_id = t.task_id "
+                "AND r.mission_id=? AND r.task_id=e.task_id "
                 "AND r.status='EXITED' AND e.fencing_token = r.fencing_token",
                 (row["task_id"], mission_id, mission_id)).fetchall()
             valid = False

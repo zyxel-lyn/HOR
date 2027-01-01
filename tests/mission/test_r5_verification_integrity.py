@@ -512,6 +512,82 @@ class EvidenceFencingBindingTests(Base):
         self.assertEqual(self.store.missing_required_inspections(self.mid), [])
 
 
+class AttemptBindingTests(Base):
+    """WP-D: evidence must be bound to the run that underlies VERIFIED.
+
+    The authoritative link is tasks.verification_id -> verifications.run_id ->
+    runs.run_id, and the evidence row must carry e.run_id = v.run_id. Evidence
+    attached to a superseded (earlier EXITED) attempt of the same task, even
+    with its own valid token, must not satisfy the gate.
+    """
+
+    def _superseded_then_verified(self):
+        """Attempt 1 EXITED with its own valid evidence; attempt 2 VERIFIED."""
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c1 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c1.run_id, c1.fencing_token)
+        self.store.record_identity(c1.run_id, c1.fencing_token, 100, 1000)
+        self.store.finish_run(c1.run_id, c1.fencing_token,
+                              RunFacts(0, True, "stop", answer="ok"))
+        # Evidence on attempt 1: its own EXITED run, its own token.
+        self.store.add_evidence(c1.run_id, c1.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        # Attempt 1 is superseded: the task is claimed again and VERIFIED there.
+        self.store._con.execute("UPDATE tasks SET status='READY' WHERE task_id='A'")
+        self.store._con.commit()
+        c2 = self.store.claim("A", owner_pid=1, owner_created_epoch_ms=1)
+        self.store.mark_dispatch_attempted(c2.run_id, c2.fencing_token)
+        self.store.record_identity(c2.run_id, c2.fencing_token, 101, 1001)
+        art = self.ws / "A.txt"
+        art.write_text("A:isi", encoding="utf-8")
+        self.store.finish_run(c2.run_id, c2.fencing_token, RunFacts(0, True, "stop", answer="ok"))
+        self.store.verify_and_attach("A", c2.run_id, c2.fencing_token, {
+            "machine_ok": True, "semantic_ok": True, "verifier": "rev",
+            "artifact_path": str(art),
+            "artifact_sha256": hashlib.sha256(art.read_bytes()).hexdigest()})
+        self.assertEqual(self.store.get_task("A")["status"], "VERIFIED")
+        return c1, c2
+
+    def test_e7_evidence_on_superseded_exited_run_does_not_satisfy_gate(self):
+        _c1, c2 = self._superseded_then_verified()
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+        # Evidence on the run that actually underlies VERIFIED satisfies it.
+        self.store.add_evidence(c2.run_id, c2.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), [])
+
+    def test_e8_missing_verification_row_is_a_gap(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), [])
+        self.store._con.execute(
+            "DELETE FROM verifications WHERE verification_id="
+            "(SELECT verification_id FROM tasks WHERE task_id='A')")
+        self.store._con.commit()
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e9_null_verification_run_id_is_a_gap(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.store._con.execute("UPDATE verifications SET run_id=NULL WHERE task_id='A'")
+        self.store._con.commit()
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+    def test_e10_null_task_verification_id_is_a_gap(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.store._con.execute(
+            "UPDATE tasks SET verification_id=NULL WHERE task_id='A'")
+        self.store._con.commit()
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+
+
 class CliReconcileVerbTests(Base):
     """WP-C: `mission reconcile` memakai store.reconcile, gerbang yang sama."""
 
