@@ -1192,7 +1192,7 @@ class MissionStore:
             # task's verification record points at. Inner joins make a missing
             # verification row or a NULL verifications.run_id a GAP.
             rows = self._con.execute(
-                "SELECT e.sha256, e.source, e.fencing_token, e.note, "
+                "SELECT e.sha256, e.source, e.fencing_token, e.note, e.path AS ev_path, "
                 "e.run_id AS ev_run_id, v.artifact_sha256 AS verified_sha256, "
                 "t.artifact_path, t.artifact_sha256 AS task_artifact_sha256, "
                 "r.run_id AS run_run_id, r.fencing_token AS run_token "
@@ -1250,6 +1250,22 @@ class MissionStore:
         artifact = ev["artifact_path"]
         if not artifact:
             return "artefak task tidak tercatat"
+        # WP-E: evidence.path is the artifact path recorded by the runner.
+        # It must name the task artifact NOW: a missing or foreign path is
+        # a gap, never a row that is accepted because the sha looks right.
+        ev_path = ev["ev_path"]
+        if not isinstance(ev_path, str) or not ev_path:
+            return "evidence tanpa path artefak"
+        try:
+            same = Path(ev_path).resolve() == Path(artifact).resolve()
+            readable = Path(ev_path).is_file() and Path(ev_path).stat().st_size >= 0
+            Path(ev_path).read_bytes()
+        except OSError:
+            return "evidence path tidak dapat dibaca di disk"
+        if not readable:
+            return "evidence path tidak ada di disk atau bukan file"
+        if not same:
+            return "evidence path bukan artefak task yang diinspeksi"
         return inspection_problem(
             inspection, task_id=task_id, artifact=artifact,
             mission_id=self.get_task(task_id)["mission_id"],
@@ -1262,12 +1278,29 @@ class MissionStore:
 
     def reconcile(self, mission_id: str, actor: str = "runner",
                   evidence_dir: str | Path | None = None) -> tuple[str, list[str]]:
-        """Final reconciliation against the requirement manifest."""
+        """Final reconciliation against the requirement manifest.
+
+        R5-V1 (WP-F): a terminal mission is never rewritten (no UPDATE, no
+        event), but its persisted status is not a verdict on the evidence
+        NOW. COMPLETED / COMPLETED_WITH_LIMITATIONS are re-checked read-only
+        against the same gate; a gap or open requirement returns
+        ``STALE_COMPLETED`` with the gap ids. FAILED / STOPPED stay as they are.
+        """
         with self.immediate():
             m = self.get_mission(mission_id)
             cur = MissionState(m["status"])
             if cur in _MISSION_TERMINAL:
                 # Never overwrite a terminal state (STOPPED/FAILED/COMPLETED...).
+                if cur in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS):
+                    required = {row["task_id"]: TaskState(row["status"])
+                                for row in self.tasks(mission_id)}
+                    ok, pending = mission_may_complete(required)
+                    gaps = list(pending)
+                    if ok:
+                        gaps = [tid for tid, _reason in
+                                self.required_inspection_gaps(mission_id, evidence_dir)]
+                    if gaps:
+                        return "STALE_COMPLETED", gaps
                 return cur.value, []
             if cur not in _RECONCILABLE:
                 mission(cur, MissionState.RECONCILING)  # legal table

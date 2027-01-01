@@ -451,6 +451,9 @@ def cmd_reconcile(args) -> int:
     verdict dari store adalah sumber kebenaran: tidak ditafsirkan ulang dan
     StoreError tidak ditangkap di sini (main() memetakannya ke EXIT_REFUSED).
     Exit 0 hanya bila mission benar-benar selesai.
+
+    R5-V1 (WP-F): the persisted mission status (DB) is reported separately
+    from the verdict of the validation NOW; a gap never yields exit 0.
     """
     store = _store(args)
     try:
@@ -464,14 +467,21 @@ def cmd_reconcile(args) -> int:
     finally:
         store.close()
     gaps = list(pending or [])
-    human = [f"mission {m['mission_id']}  {m['status']}",
-             f"  verdict: {verdict}"]
+    persisted_status = m["status"]
+    ok = verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS") and not gaps
+    # persisted: the validation verdict IS the stored status; False means the
+    # verdict is a validation-only result (e.g. STALE_COMPLETED).
+    persisted = ok and verdict == persisted_status
+    human = [f"mission {m['mission_id']}",
+             f"  status (persisted): {persisted_status}",
+             f"  verdict (validasi kini): {verdict}"]
     if gaps:
         human.append("  gap: " + ", ".join(gaps))
     _emit(args, "\n".join(human),
-          {"mission_id": m["mission_id"], "status": m["status"],
-           "verdict": verdict, "gaps": gaps})
-    return EXIT_OK if verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS") else EXIT_REFUSED
+          {"mission_id": m["mission_id"], "status": persisted_status,
+           "persisted_status": persisted_status, "verdict": verdict,
+           "persisted": persisted, "gaps": gaps})
+    return EXIT_OK if ok else EXIT_REFUSED
 
 
 def cmd_resolve(args) -> int:

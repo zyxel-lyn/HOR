@@ -639,6 +639,102 @@ class CliReconcileVerbTests(Base):
         self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
         self.assertIn("COMPLETED", out)
 
+class TerminalReconcileConsistencyTests(Base):
+    """WP-F: a persisted COMPLETED with a verification gap is not a success.
+
+    The stored history is never rewritten (no UPDATE, no event), but the
+    reconcile verdict, the CLI exit code and both outputs must name the gap.
+    """
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _reconcile(self):
+        return self._cli(["mission", "reconcile", "--mission-id", self.mid,
+                          "--database", str(self.db)])
+
+    def _legacy_completed(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store._con.execute("UPDATE missions SET status='COMPLETED' WHERE mission_id=?",
+                                (self.mid,))
+        self.store._con.commit()
+        return c
+
+    def _counts(self):
+        sql_e = "SELECT COUNT(*) FROM events WHERE mission_id=?"
+        sql_m = "SELECT status, updated_at, reconciled_at, completed_at FROM missions WHERE mission_id=?"
+        return (self.store._con.execute(sql_e, (self.mid,)).fetchone()[0],
+                tuple(self.store._con.execute(sql_m, (self.mid,)).fetchone()))
+
+    def test_store_terminal_completed_with_gap_is_stale_and_not_rewritten(self):
+        self._legacy_completed()
+        before = self._counts()
+        verdict, gaps = self.store.reconcile(self.mid)
+        self.assertEqual((verdict, gaps), ("STALE_COMPLETED", ["A"]))
+        self.assertEqual(self._counts(), before)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_cli_terminal_completed_with_gap_refuses_and_separates_status(self):
+        self._legacy_completed()
+        before = self._counts()
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 2)
+        self.assertIn("status (persisted): COMPLETED", out)
+        self.assertIn("verdict (validasi kini): STALE_COMPLETED", out)
+        self.assertIn("gap: A", out)
+        self.assertEqual(self._counts(), before)
+        code, out, _err = self._cli(["mission", "reconcile", "--mission-id", self.mid,
+                                     "--database", str(self.db), "--json"])
+        self.assertEqual(code, 2)
+        data = json.loads(out)
+        self.assertEqual(data["status"], "COMPLETED")
+        self.assertEqual(data["persisted_status"], "COMPLETED")
+        self.assertEqual(data["verdict"], "STALE_COMPLETED")
+        self.assertIs(data["persisted"], False)
+        self.assertEqual(data["gaps"], ["A"])
+
+    def test_terminal_completed_that_meets_gate_is_idempotent_exit_0(self):
+        c = self._legacy_completed()
+        add_valid_evidence(self.store, self.ws, c)
+        before = self._counts()
+        for _ in range(2):
+            verdict, gaps = self.store.reconcile(self.mid)
+            self.assertEqual((verdict, gaps), ("COMPLETED", []))
+            code, out, _err = self._cli(["mission", "reconcile", "--mission-id", self.mid,
+                                         "--database", str(self.db), "--json"])
+            self.assertEqual(code, 0)
+            data = json.loads(out)
+            self.assertEqual(data["verdict"], "COMPLETED")
+            self.assertIs(data["persisted"], True)
+            self.assertEqual(data["gaps"], [])
+        self.assertEqual(self._counts(), before)
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_terminal_stopped_stays_unsuccessful(self):
+        self.running_mission({"task_id": "A"})
+        self.store.mission_to(self.mid, MissionState.STOPPED, "owner")
+        verdict, gaps = self.store.reconcile(self.mid)
+        self.assertEqual((verdict, gaps), ("STOPPED", []))
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "STOPPED")
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 2)
+        self.assertIn("status (persisted): STOPPED", out)
+
+    def test_terminal_failed_stays_unsuccessful(self):
+        self.running_mission({"task_id": "A"})
+        self.store._con.execute("UPDATE missions SET status='FAILED' WHERE mission_id=?",
+                                (self.mid,))
+        self.store._con.commit()
+        verdict, gaps = self.store.reconcile(self.mid)
+        self.assertEqual((verdict, gaps), ("FAILED", []))
+        code, out, _err = self._reconcile()
+        self.assertEqual(code, 2)
+        self.assertIn("status (persisted): FAILED", out)
+        self.assertIn("verdict (validasi kini): FAILED", out)
 
 if __name__ == "__main__":
     unittest.main()
