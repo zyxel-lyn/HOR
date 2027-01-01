@@ -736,5 +736,91 @@ class TerminalReconcileConsistencyTests(Base):
         self.assertIn("status (persisted): FAILED", out)
         self.assertIn("verdict (validasi kini): FAILED", out)
 
+
+class AuditRound3FollowUpTests(Base):
+    """Temuan audit independen round 3 (R3F): MAJOR manifest bytes + MINOR 2/4/5."""
+
+    def _cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _reconciling(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        c = self.verified_task("A", inspection_required=True)
+        self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
+        return c
+
+    def _reconcile(self):
+        return self._cli(["mission", "reconcile", "--mission-id", self.mid,
+                          "--database", str(self.db)])
+
+    def test_f01_malformed_manifest_bytes_is_a_gap_not_a_crash(self):
+        for bad in ("abc", None, "-", "1.5"):
+            with self.subTest(bytes=bad):
+                self.setUp()
+                c = self._reconciling()
+                add_valid_evidence(self.store, self.ws, c)
+                row = self.store._con.execute(
+                    "SELECT note FROM evidence WHERE task_id='A' "
+                    "AND kind='rea_inspection'").fetchone()
+                note = json.loads(row[0])
+                mf = Path(note["subject_path"]) / "MANIFEST.json"
+                man = json.loads(mf.read_text(encoding="utf-8"))
+                for m in man["members"]:
+                    m["bytes"] = bad
+                mf.write_text(json.dumps(man), encoding="utf-8")
+                gaps = [tid for tid, _r in self.store.required_inspection_gaps(self.mid)]
+                self.assertEqual(gaps, ["A"], f"bytes={bad!r} harus jadi gap, bukan exception")
+
+    def test_f02_accepted_hashes_ignores_inspection_snapshot_digest(self):
+        c = self._reconciling()
+        add_valid_evidence(self.store, self.ws, c)
+        row = self.store._con.execute(
+            "SELECT sha256 FROM evidence WHERE task_id='A' AND kind='rea_inspection'").fetchone()
+        self.assertNotIn(row[0], self.store.accepted_hashes("A"))
+
+    def test_f03_status_verb_reports_stale_completed(self):
+        c = self._reconciling()
+        add_valid_evidence(self.store, self.ws, c)
+        self.assertEqual(self._reconcile()[0], 0)
+        note = json.loads(self.store._con.execute(
+            "SELECT note FROM evidence WHERE task_id='A' AND kind='rea_inspection'").fetchone()[0])
+        (Path(note["subject_path"]) / "A.txt").write_text("DIUBAH", encoding="utf-8")
+        code, out, _err = self._cli(["mission", "status", "--mission-id", self.mid,
+                                     "--database", str(self.db)])
+        self.assertEqual(code, 2)
+        self.assertIn("STALE_COMPLETED", out)
+
+    def test_f04_report_verb_refuses_stale_completed(self):
+        c = self._reconciling()
+        add_valid_evidence(self.store, self.ws, c)
+        self.assertEqual(self._reconcile()[0], 0)
+        note = json.loads(self.store._con.execute(
+            "SELECT note FROM evidence WHERE task_id='A' AND kind='rea_inspection'").fetchone()[0])
+        (Path(note["subject_path"]) / "A.txt").write_text("DIUBAH", encoding="utf-8")
+        # laporan final harus ADA supaya gerbang integritas yang diuji, bukan cek file
+        rp = self.ws / "evidence" / f"mission-report-{self.mid[:8]}.json"
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"mission": {"mission_id": self.mid, "status": "COMPLETED"}}
+        payload["report_sha256"] = hashlib.sha256(
+            json.dumps(payload, indent=2, default=str).encode("utf-8")).hexdigest()
+        rp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        code, out, err = self._cli(["mission", "report", "--mission-id", self.mid,
+                                    "--database", str(self.db)])
+        self.assertEqual(code, 2)
+        self.assertIn("STALE_COMPLETED", out + err)
+
+    def test_f05_valid_evidence_still_accepted_and_status_exit_0(self):
+        c = self._reconciling()
+        add_valid_evidence(self.store, self.ws, c)
+        self.assertEqual(self._reconcile()[0], 0)
+        code, out, _err = self._cli(["mission", "status", "--mission-id", self.mid,
+                                     "--database", str(self.db)])
+        self.assertEqual(code, 0)
+        self.assertNotIn("STALE_COMPLETED", out)
+
+
 if __name__ == "__main__":
     unittest.main()

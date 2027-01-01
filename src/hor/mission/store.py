@@ -402,9 +402,15 @@ class MissionStore:
         return r
 
     def accepted_hashes(self, task_id: str) -> list[str]:
-        """Artifact hashes already accepted for this task (reuse detection)."""
+        """Artifact hashes already accepted for this task (reuse detection).
+
+        R5-V1 (WP-F follow-up): only artifact rows count. A rea_inspection row
+        stores the DIRECTORY snapshot digest in sha256, so including it made the
+        gate treat a valid inspection subject as a reused artifact hash.
+        """
         return [row[0] for row in self._con.execute(
-            "SELECT sha256 FROM evidence WHERE task_id=? AND sha256 IS NOT NULL", (task_id,))]
+            "SELECT sha256 FROM evidence WHERE task_id=? AND sha256 IS NOT NULL "
+            "AND kind != 'rea_inspection'", (task_id,))]
 
     def tasks(self, mission_id: str) -> list[sqlite3.Row]:
         return self._con.execute(
@@ -1271,9 +1277,7 @@ class MissionStore:
             mission_id=self.get_task(task_id)["mission_id"],
             run_id=ev["run_run_id"], fencing_token=ev["run_token"],
             artifact_sha256=ev["task_artifact_sha256"] or ev["verified_sha256"],
-            known_hashes=[r[0] for r in self._con.execute(
-                "SELECT sha256 FROM evidence WHERE task_id=? AND kind='artifact' "
-                "AND sha256 IS NOT NULL", (task_id,))],
+            known_hashes=self.accepted_hashes(task_id),
             workspace=workspace, evidence_dir=str(evidence_dir))
 
     def reconcile(self, mission_id: str, actor: str = "runner",

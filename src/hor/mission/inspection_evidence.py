@@ -21,6 +21,23 @@ REQUIRED_FIELDS = ("evidence_id", "inspection_result", "task_id", "mission_id", 
                    "fencing_token", "inspector", "operation", "subject_path", "subject_sha256")
 
 
+def _member_bytes(entry) -> int | None:
+    """Size claimed by a manifest member, or None when the claim is unusable.
+
+    A malformed manifest must surface as a verification gap, never as an
+    uncaught ValueError/TypeError that the CLI maps to EXIT_USAGE.
+    """
+    raw = entry.get("bytes", -1)
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def membership_digest_of(members) -> str:
     """The digest ``hor.cli._rea_inspector.snapshot_dir`` returns."""
     return hashlib.sha256("".join(str(m["path"]) + str(m["sha256"]) for m in members)
@@ -100,7 +117,9 @@ def inspection_problem(inspection, *, task_id: str, artifact: str, mission_id: s
         if not isinstance(m, dict) or not m.get("path") or not m.get("sha256"):
             return "entri manifest subject malformed"
         listed[str(m["path"]).replace("\\", "/")] = m
-    if not any(m.get("sha256") == artifact_sha and int(m.get("bytes", -1)) == artifact_size
+    if any(_member_bytes(m) is None for m in listed.values()):
+        return "entri manifest subject dengan ukuran tidak valid"
+    if not any(m.get("sha256") == artifact_sha and _member_bytes(m) == artifact_size
                for m in listed.values()):
         return "artefak tidak ada di dalam subject manifest (keanggotaan tidak terbukti)"
     actual: dict[str, dict] = {}
@@ -122,7 +141,7 @@ def inspection_problem(inspection, *, task_id: str, artifact: str, mission_id: s
         want = listed[rel]
         if real["sha256"] != str(want["sha256"]).lower():
             return f"isi file BERUBAH: {rel} (manifest {str(want['sha256'])[:12]} != aktual {real['sha256'][:12]})"
-        if int(want.get("bytes", -1)) != real["bytes"]:
+        if _member_bytes(want) != real["bytes"]:
             return f"ukuran file berbeda: {rel} (manifest {want.get('bytes')} != aktual {real['bytes']})"
     if manifest.get("run_id") not in (None, run_id):
         return "manifest subject milik run lain"

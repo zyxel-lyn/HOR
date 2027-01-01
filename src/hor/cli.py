@@ -24,7 +24,7 @@ from pathlib import Path
 from .adapters.base import AdapterError
 from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
 from .mission.runner import MissionRunner
-from .mission.states import MissionState, TaskState, TransitionError
+from .mission.states import MissionState, TaskState, TransitionError, mission_may_complete
 from .mission.store import MissionStore, StoreError
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
@@ -415,10 +415,28 @@ def cmd_submit(args) -> int:
 
 
 def cmd_status(args) -> int:
+    """Mission status. Read-only: never mutates a persisted row.
+
+    R5-V1 (WP-F follow-up): the persisted status is not a verdict on the
+    evidence NOW. For a terminal COMPLETED mission the same gate is re-checked
+    read-only and a gap is reported as `verdict (validasi kini)` with exit 2.
+    """
     store = _store(args)
     try:
         m = _mission(store, args.mission_id)
         tasks = store.tasks(args.mission_id)
+        ws = Path(m["workspace"])
+        verdict, pending = m["status"], []
+        if MissionState(m["status"]) in (MissionState.COMPLETED,
+                                        MissionState.COMPLETED_WITH_LIMITATIONS):
+            ok, open_ids = mission_may_complete(
+                {t["task_id"]: TaskState(t["status"]) for t in tasks})
+            gaps = list(open_ids)
+            if ok:
+                gaps = [tid for tid, _reason in store.required_inspection_gaps(
+                    args.mission_id, str(ws / "evidence"))]
+            if gaps:
+                verdict, pending = "STALE_COMPLETED", gaps
     finally:
         store.close()
     counts: dict[str, int] = {}
@@ -432,9 +450,14 @@ def cmd_status(args) -> int:
         blocked = [d for d in deps[t["task_id"]] if d]
         lines.append(f"  - {t['task_id']:<6} {t['status']:<10} attempt {t['attempts']}/{t['max_attempts']}"
                      + (f"  deps: {','.join(blocked)}" if blocked else ""))
+    gaps = list(pending or [])
+    if gaps:
+        lines.append(f"  verdict (validasi kini): {verdict}")
+        lines.append("  gap: " + ", ".join(gaps))
     _emit(args, "\n".join(lines),
-          {"mission": dict(m), "tasks": [dict(t) for t in tasks], "counts": counts})
-    return EXIT_OK
+          {"mission": dict(m), "tasks": [dict(t) for t in tasks], "counts": counts,
+           "verdict": verdict, "gaps": gaps})
+    return EXIT_OK if not gaps else EXIT_REFUSED
 
 
 def cmd_pause(args) -> int:
@@ -566,6 +589,21 @@ def cmd_report(args) -> int:
             raise CliError(f"laporan rusak: hash tersimpan {stored} != hitung {actual}", EXIT_REFUSED)
         if data.get("mission", {}).get("mission_id") != args.mission_id:
             raise CliError("laporan milik mission lain: identitas tidak cocok", EXIT_REFUSED)
+        # R5-V1 (WP-F follow-up): the report is a claim about the evidence
+        # at completion time. If the gate no longer holds NOW, refuse instead
+        # of serving a COMPLETED report with exit 0.
+        if MissionState(m["status"]) in (MissionState.COMPLETED,
+                                        MissionState.COMPLETED_WITH_LIMITATIONS):
+            ok_now, open_ids = mission_may_complete(
+                {t["task_id"]: TaskState(t["status"]) for t in store.tasks(args.mission_id)})
+            gaps_now = list(open_ids)
+            if ok_now:
+                gaps_now = [tid for tid, _reason in store.required_inspection_gaps(
+                    args.mission_id, str(ws / "evidence"))]
+            if gaps_now:
+                raise CliError(
+                    "laporan '%s' tidak lagi didukung evidence (STALE_COMPLETED); gap: %s"
+                    % (m["status"], ", ".join(gaps_now)), EXIT_REFUSED)
         with store.immediate():
             store._con.execute("UPDATE missions SET report_path=?, report_sha256=? WHERE mission_id=?",
                                (str(path), actual, args.mission_id))
