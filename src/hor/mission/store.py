@@ -290,12 +290,18 @@ class MissionStore:
             raise StoreError(f"mission tidak ada: {mission_id}")
         return row
 
-    def mission_to(self, mission_id: str, new: MissionState, actor: str, reason: str = "") -> None:
+    def mission_to(self, mission_id: str, new: MissionState, actor: str, reason: str = "",
+                   *, evidence_dir: str | Path | None = None) -> None:
         """Guarded mission transition.
 
         A terminal mission never changes again. COMPLETED /
         COMPLETED_WITH_LIMITATIONS / FAILED require RECONCILING and satisfied
         requirements, so a bounded run cannot fail a resumable mission.
+
+        R5-V1: the required-inspection evidence gate is enforced HERE, inside
+        the same transaction as the transition, so no caller can bypass the
+        runner/reconcile gate by writing COMPLETED directly. FAILED stays
+        allowed: a failed mission is not a false success.
         """
         with self.immediate():
             row = self.get_mission(mission_id)
@@ -316,6 +322,11 @@ class MissionStore:
                         raise StoreError("mission tidak boleh FAILED: semua requirement terpenuhi")
                 elif not ok:
                     raise StoreError(f"mission tidak boleh {new.value}: requirement terbuka {pending}")
+                if new in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS):
+                    gaps = self.missing_required_inspections(mission_id, evidence_dir)
+                    if gaps:
+                        raise StoreError(
+                            "required inspection belum lengkap: " + ",".join(gaps))
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (new.value, utcnow(), mission_id))
             self._event("transition", actor, mission_id=mission_id, frm=cur, to=new, detail=reason)

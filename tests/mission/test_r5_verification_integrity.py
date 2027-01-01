@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from hor.cli import main  # noqa: E402
 from hor.mission.runner import MissionRunner, RunnerResult  # noqa: E402
 from hor.mission.states import MissionState  # noqa: E402
-from hor.mission.store import MissionStore, RunFacts  # noqa: E402
+from hor.mission.store import MissionStore, RunFacts, StoreError  # noqa: E402
 from hor.mission.worker import WorkerKind  # noqa: E402
 
 VALID_SHA = "a" * 64
@@ -341,6 +341,60 @@ class CliGateTests(unittest.TestCase):
                                       "--database", str(db), "--max-tasks", "5",
                                       "--deadline", "60"])
         self.assertEqual(code, 2)
+
+
+class StoreBoundaryGateTests(Base):
+    """R5-V1 round 2: the evidence gate lives in MissionStore.mission_to itself."""
+
+    def _reconciling_mission(self, inspection_required=True):
+        self.running_mission({"task_id": "A", "inspection_required": inspection_required})
+        c = self.verified_task("A", inspection_required=inspection_required)
+        self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
+        return c
+
+    def test_t1_store_mission_to_completed_blocks_without_evidence(self):
+        self._reconciling_mission()
+        with self.assertRaises(StoreError) as ctx:
+            self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "paksa")
+        self.assertIn("required inspection belum lengkap: A", str(ctx.exception))
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RECONCILING")
+
+    def test_t2_store_mission_to_completed_succeeds_with_valid_evidence(self):
+        c = self._reconciling_mission()
+        self.store.add_evidence(c.run_id, c.fencing_token, "rea_inspection", "p",
+                                VALID_SHA, "rea:inspect_artifact", note="ok")
+        self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "selesai",
+                              evidence_dir=self.ws / "evidence")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_t3_store_mission_to_completed_without_inspection_requirement(self):
+        self._reconciling_mission(inspection_required=False)
+        self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "selesai",
+                              evidence_dir=self.ws / "evidence")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "COMPLETED")
+
+    def test_t4_store_mission_to_failed_stays_allowed_with_missing_inspection(self):
+        self.running_mission({"task_id": "A", "inspection_required": True})
+        self.verified_task("A", inspection_required=True)
+        self.store.add_task(self.mid, "B", "B", "tulis B.txt")
+        self.store.mission_to(self.mid, MissionState.RECONCILING, "owner", "tes")
+        self.assertEqual(self.store.missing_required_inspections(self.mid), ["A"])
+        self.store.mission_to(self.mid, MissionState.FAILED, "owner", "gagal",
+                              evidence_dir=self.ws / "evidence")
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "FAILED")
+
+    def test_t5_rejection_leaves_no_partial_state_or_transition_event(self):
+        self._reconciling_mission()
+        sql = ("SELECT COUNT(*) FROM events WHERE mission_id=? AND kind='transition' "
+               "AND to_state='COMPLETED'")
+        before = self.store._con.execute(sql, (self.mid,)).fetchone()[0]
+        for _ in range(2):
+            with self.assertRaises(StoreError) as ctx:
+                self.store.mission_to(self.mid, MissionState.COMPLETED, "owner", "paksa")
+            self.assertIn("required inspection belum lengkap: A", str(ctx.exception))
+        self.assertEqual(self.store.get_mission(self.mid)["status"], "RECONCILING")
+        after = self.store._con.execute(sql, (self.mid,)).fetchone()[0]
+        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":
