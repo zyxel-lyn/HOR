@@ -16,11 +16,21 @@ variables. There is no hidden default provider and no silent fallback.
 | Field | Meaning |
 |---|---|
 | `deps` | task ids that must be VERIFIED first |
-| `max_attempts` | retry budget (default 2) |
+| `max_attempts` | retry budget (default 2); must be a positive integer, anything else is refused at `mission create` and at claim time |
+| `inspection_required` | JSON boolean; `true` persists `1` and makes an `rea_inspection` evidence row mandatory for that task. The persisted policy cannot be lowered by a missing, corrupt or foreign manifest |
 | `retry_policy` | `never` (default) or `idempotent_task`; only the latter allows a retry |
 | `expected_content` | exact expected artifact content |
 | `priority`, `manifest_pos` | selection order |
 | `resource_key` | mutual exclusion between tasks |
+
+## Claim refusals
+
+Three outcomes are reported differently: a bounded stop (mission deadline or
+`max_tasks` budget used up) ends the invocation as `BOUNDED` with exit 0; a
+transient contention (lease held, dependency not yet VERIFIED, resource lock,
+task not in a claimable state) leaves the mission `RUNNING`; a material refusal
+(retries exhausted, a legacy non-integer budget row) persists the mission as
+`BLOCKED` and exits 2.
 
 ## Environment
 

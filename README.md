@@ -304,63 +304,70 @@ format.
 prints the missing checks; after `mission create` it exits 0 with
 `database dapat dibuka: 1 mission, schema 3`. `doctor` creates nothing.
 
-Known limitation: **`mission create --manifest` cannot enable REA inspection.**
-The manifest is validated for `task_id`, `instruction` and `deps` only: a
-duplicate id, an unknown dependency, a self-dependency, a cycle, a non-object
-task or a task without `task_id`/`instruction` is refused before anything is
-written. `max_attempts` and `expected_content` are stored as given, without
-checks. The instruction check on this path tests truthiness, so a
-whitespace-only string is accepted here, while `mission submit` strips it.
-`inspection_required` is not stored by the manifest path at all; a field of
-that name is ignored. Only `mission submit` sets the flag (from the compiled
-plan). This is a documented defect; the engine is not changed in this
-documentation release.
+`mission create --manifest` validates every task before anything is written:
+`task_id`, `instruction` and `deps` (duplicate id, unknown dependency,
+self-dependency, cycle, non-object task), `max_attempts`, and
+`inspection_required`. `max_attempts` is an integer contract: a positive whole
+number, never a boolean, a decimal, `null`, an object or an array, and never
+above the SQLite storage limit. `"banana"` and `""` are refused with exit 1
+before a mission or a task exists. `inspection_required` must be a JSON boolean;
+`true` is stored as `1` on the task row and is the persistent policy that makes
+an inspection mandatory for that task. `expected_content` is stored as given.
+The instruction check on this path tests truthiness, so a whitespace-only string
+is accepted here, while `mission submit` strips it.
 
-`max_attempts` is also stored without validation, and the store column is
-declared `INTEGER`. A JSON string that SQLite can read as a number is converted
-on the way in, so `"max_attempts": "3"` behaves like `3`. A string it cannot read
-as a number, for example `"banana"` or `""`, is kept as TEXT. Task claiming then
-compares that text with an integer, raises
-`TypeError: '>=' not supported between instances of 'int' and 'str'`, and the
-mission stays `RUNNING` with its task still `PENDING` and no run recorded.
-`mission start` and `mission resume` report `status: BOUNDED` and exit 0 in that
-state, so a repeated call looks like progress while nothing moves. Supply a
-positive integer for `max_attempts`; nothing validates or repairs the value, and
-a mission already in this state is not recovered by rerunning `start`.
+A mission or task already in the database is not repaired: a row written by an
+older version that still holds a non-integer `max_attempts` is refused at claim
+time in a controlled way (exit 2, no traceback), and the mission is persisted as
+`BLOCKED` with the reason. Recovery is an owner decision through
+`mission resolve`. Values are never replaced with a default.
+
+Claim refusals have three distinct outcomes, and the CLI reports them
+differently. A **bounded stop** (the mission deadline passed, or the `max_tasks`
+budget is used up) ends the invocation normally: `status: BOUNDED`, exit 0. A
+**transient contention** (another actor holds the lease, a dependency is not
+VERIFIED yet, a resource lock is held, the task is not in a claimable state)
+leaves the mission `RUNNING` so the next invocation picks the work up again. A
+**material refusal** (retries exhausted, a legacy row that cannot be used)
+persists the mission as `BLOCKED` and the CLI exits 2.
+
+Required inspection is gated on the persisted task policy, not on a file that can
+disappear: a VERIFIED task whose `inspection_required` is `1` stays unaccepted
+until an `rea_inspection` evidence row exists for the same mission and run, and a missing,
+corrupt or disagreeing manifest cannot drop that requirement. Only a manifest
+that adds the requirement is honoured.
 
 ## Testing status
 
-Automated suite on the v0.2.0 baseline (Windows 11, Python 3.14):
+Automated suite after R5 engine stabilization (deterministic — no network, no model provider):
 
 ```powershell
-python -m unittest discover -s tests -t .
+python -m pytest tests/mission -q -p no:cacheprovider --tb=short -rs
 ```
 
-Result of that run: **430 tests collected, 428 passed, 1 skipped, 1 failed.**
+Result of that run: **450 collected, 448 passed, 2 skipped** (`SubmitEndToEnd` real-Hermes variant is opt-in via `HOR_REAL_HERMES=1`; `test_omp_integration` is opt-in via `HOR_INTEGRATION=1`). Both skips are reported explicitly — never silently skipped or passed.
 
-The single failure is
-`tests.mission.test_final_correction.SubmitEndToEnd.test_submit_persists_the_plan`.
-It calls `hermes -z` without an explicit model, so it depends on the machine's
-default Hermes model configuration; it fails when that default points at an
-unavailable model. The same path passes through the CLI with an explicit model
-(`herompea mission submit`). The test was not disabled or skipped.
+The deterministic `SubmitEndToEnd::test_submit_persists_the_plan` now runs through a fake Hermes executable (`HOR_HERMES_CLI`) and asserts the persisted plan directly from the disposable SQLite database: `plan_json`, `directive_sha256`, task ids/deps/`expected_content`/`inspection_required` all stored. The old failure ("Hermes tidak menghasilkan task apa pun" exit 2 from the real default model) is gone from the default run.
 
-`python -m unittest tests.test_routing` runs 10 tests and passes; that is the
-routing subset only, not the whole suite. See
-[docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md) for the native
-Hermes x OMP x REA runtime acceptance record and its limitations.
+The fixed defects:
+- `max_attempts` is a positive-integer contract; `"banana"` / `""` / booleans / decimals are refused with exit 1 before anything is written. A legacy row holding a non-integer is refused at claim time: `mission` persists `BLOCKED`, CLI exits 2, recovery via `mission resolve`.
+- `mission create --manifest` stores `inspection_required` (`true` → `1` on the task row). The persisted policy is the base inspection gate; a missing, corrupt or foreign manifest cannot lower it, and evidence must belong to the same mission.
+- Claim refusals are three distinct outcomes: bounded stop → `BOUNDED` exit 0; transient contention (lease held, dependency not VERIFIED, resource lock, task not claimable) → mission stays `RUNNING`; material refusal (retries exhausted, legacy non-integer budget row) → mission persists `BLOCKED`, CLI exits 2.
+- `immediate()` is nesting-safe via SQLite savepoints; a failing task addition leaves no partial mission.
+- `docs/architecture/schema-v0.2.sql` is now generated from `src/hor/mission/schema.py` (schema_version 3) by `render_ddl()` and locked by `DocParityTests` (line-exact parity plus executable-doc equivalence; `.gitattributes` pins the file to LF so a Windows checkout cannot drift it).
+
+```powershell
+python -m unittest tests.test_routing   # routing subset only, not the whole suite
+```
+runs 10 tests and passes.
+
+See [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md) for the native Hermes x OMP x REA runtime acceptance record and its limitations.
 
 ## Known limitations
 
 - **Windows only.** Linux and macOS are untested; no claim is made.
-- **REA installation isolation (AC6): reported PASS, evidence not in this
-  repository.** On the validation machine the REA installation granted the
-  separate OMP account Read & Execute only, and a write attempt from that
-  account was refused by the operating system. The detailed AC6 evidence files
-  are not part of the v0.2.0 tree, so the claim is reported here as status, not
-  as a reproducible artifact. The AC6 helper has a known documentation defect
-  (a zero-byte identity file written before the value is assigned).
-
+- **Real integration is opt-in.** `HOR_REAL_HERMES=1` (real Hermes CLI + model) and `HOR_INTEGRATION=1` (OMP) are not exercised by the default deterministic run; they report themselves as NOT EXECUTED.
+- **REA installation isolation (AC6): reported PASS, evidence not in this repository.** On the validation machine the REA installation granted the separate OMP account Read & Execute only, and a write attempt from that account was refused by the operating system. The detailed AC6 evidence files are not part of the v0.2.0 tree, so the claim is reported here as status, not as a reproducible artifact. The AC6 helper has a known documentation defect (a zero-byte identity file written before the value is assigned).
 - **Routing is heuristic.** Keyword matching is intentionally simple; ambiguous
   requests may need an explicit agent name.
 - **OMP launcher quirk.** `omp.cmd` resolves Bun from `%USERPROFILE%`, so a

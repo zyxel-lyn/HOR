@@ -21,10 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .adapters.base import AdapterError
 from .mission.recovery import BLOCKED, OWNER_DECIDES, plan_recovery
 from .mission.runner import MissionRunner
-from .mission.states import MissionState, TaskState
-from .mission.store import MissionStore
+from .mission.states import MissionState, TaskState, TransitionError, mission_may_complete
+from .mission.store import MissionStore, StoreError
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
 TERMINAL = {MissionState.COMPLETED.value, MissionState.FAILED.value, MissionState.STOPPED.value}
@@ -213,6 +214,33 @@ def _load_manifest_file(path: str) -> dict:
     return data
 
 
+def _coerce_max_attempts(value, tid: str) -> int:
+    """R5-01: integer positif sebagai kontrak utama. Tolak boolean, desimal,
+    null, objek, array, string numerik, dan nilai di luar kapasitas SQLite."""
+    if isinstance(value, bool):
+        raise CliError(f"max_attempts {tid} harus integer positif, bukan boolean")
+    if value is None:
+        raise CliError(f"max_attempts {tid} tidak boleh null")
+    if isinstance(value, float):
+        raise CliError(f"max_attempts {tid} tidak boleh desimal")
+    if not isinstance(value, int):
+        raise CliError(f"max_attempts {tid} harus integer positif")
+    if value <= 0:
+        raise CliError(f"max_attempts {tid} harus positif (diberi {value})")
+    if value > 9223372036854775807:
+        raise CliError(f"max_attempts {tid} melebihi kapasitas penyimpanan SQLite")
+    return value
+
+
+def _coerce_inspection_required(value, tid: str) -> bool:
+    """R5-02: inspeksi wajib boolean asli. Tolak 'true'/'false', angka, null."""
+    if value is None:
+        raise CliError(f"inspection_required {tid} tidak boleh null")
+    if not isinstance(value, bool):
+        raise CliError(f"inspection_required {tid} harus boolean (true/false)")
+    return value
+
+
 def _validate_tasks(tasks: list[dict]) -> list[dict]:
     """Validate the task graph BEFORE anything is written."""
     ids: set[str] = set()
@@ -231,6 +259,10 @@ def _validate_tasks(tasks: list[dict]) -> list[dict]:
             raise CliError(f"deps {tid} harus list")
         if tid in deps:
             raise CliError(f"task {tid} bergantung pada dirinya sendiri")
+        task["max_attempts"] = _coerce_max_attempts(
+            task.get("max_attempts", 2), tid)
+        task["inspection_required"] = _coerce_inspection_required(
+            task.get("inspection_required", False), tid)
     for task in tasks:
         for d in task.get("deps") or []:
             if d not in ids:
@@ -260,13 +292,10 @@ def cmd_create(args) -> int:
     tasks = _validate_tasks(_load_manifest_file(args.manifest)["tasks"]) if args.manifest else []
     store = _store(args)
     try:
-        mid = store.create_mission(args.name, str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(tasks):
-            store.add_task(mid, task["task_id"], task.get("title") or task["task_id"],
-                           task["instruction"], deps=task.get("deps") or [],
-                           manifest_pos=task.get("manifest_pos", i),
-                           max_attempts=task.get("max_attempts", 2),
-                           expected_content=task.get("expected_content"))
+        # R5-01: mission + tasks are one atomic unit; a late task failure
+        # leaves no partial mission behind.
+        mid = store.create_mission_with_tasks(
+            args.name, str(ws), tasks, max_tasks=args.max_tasks)
     finally:
         store.close()
     _emit(args, f"mission dibuat: {mid}\n  task: {len(tasks)}",
@@ -344,13 +373,16 @@ def cmd_submit(args) -> int:
 
     store = _store(args)
     try:
-        mid = store.create_mission(args.name or "submitted", str(ws), max_tasks=args.max_tasks)
-        for i, task in enumerate(plan.tasks):
-            store.add_task(mid, task.task_id, task.task_id, task.instruction,
-                           deps=list(task.deps), manifest_pos=i,
-                           expected_content=task.expected_content,
-                           inspection_required=task.inspector is not None,
-                           artifact_dir=str(ws))
+        # R5 fix: mission + every task is ONE transaction. A late task
+        # validation failure rolls the whole unit back: no partial mission.
+        plan_tasks = [
+            {"task_id": t.task_id, "title": t.task_id, "instruction": t.instruction,
+             "deps": list(t.deps), "manifest_pos": i,
+             "expected_content": t.expected_content,
+             "inspection_required": t.inspector is not None}
+            for i, t in enumerate(plan.tasks)]
+        mid = store.create_mission_with_tasks(
+            args.name or "submitted", str(ws), plan_tasks, max_tasks=args.max_tasks)
         out = ws / "evidence" / "directive-plan.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(plan.to_json(), encoding="utf-8")
@@ -383,10 +415,28 @@ def cmd_submit(args) -> int:
 
 
 def cmd_status(args) -> int:
+    """Mission status. Read-only: never mutates a persisted row.
+
+    R5-V1 (WP-F follow-up): the persisted status is not a verdict on the
+    evidence NOW. For a terminal COMPLETED mission the same gate is re-checked
+    read-only and a gap is reported as `verdict (validasi kini)` with exit 2.
+    """
     store = _store(args)
     try:
         m = _mission(store, args.mission_id)
         tasks = store.tasks(args.mission_id)
+        ws = Path(m["workspace"])
+        verdict, pending = m["status"], []
+        if MissionState(m["status"]) in (MissionState.COMPLETED,
+                                        MissionState.COMPLETED_WITH_LIMITATIONS):
+            ok, open_ids = mission_may_complete(
+                {t["task_id"]: TaskState(t["status"]) for t in tasks})
+            gaps = list(open_ids)
+            if ok:
+                gaps = [tid for tid, _reason in store.required_inspection_gaps(
+                    args.mission_id, str(ws / "evidence"))]
+            if gaps:
+                verdict, pending = "STALE_COMPLETED", gaps
     finally:
         store.close()
     counts: dict[str, int] = {}
@@ -400,9 +450,14 @@ def cmd_status(args) -> int:
         blocked = [d for d in deps[t["task_id"]] if d]
         lines.append(f"  - {t['task_id']:<6} {t['status']:<10} attempt {t['attempts']}/{t['max_attempts']}"
                      + (f"  deps: {','.join(blocked)}" if blocked else ""))
+    gaps = list(pending or [])
+    if gaps:
+        lines.append(f"  verdict (validasi kini): {verdict}")
+        lines.append("  gap: " + ", ".join(gaps))
     _emit(args, "\n".join(lines),
-          {"mission": dict(m), "tasks": [dict(t) for t in tasks], "counts": counts})
-    return EXIT_OK
+          {"mission": dict(m), "tasks": [dict(t) for t in tasks], "counts": counts,
+           "verdict": verdict, "gaps": gaps})
+    return EXIT_OK if not gaps else EXIT_REFUSED
 
 
 def cmd_pause(args) -> int:
@@ -411,6 +466,45 @@ def cmd_pause(args) -> int:
 
 def cmd_stop(args) -> int:
     return _lifecycle(args, MissionState.STOPPED)
+
+
+def cmd_reconcile(args) -> int:
+    """Finalisasi lewat gerbang yang sama dengan runner (MissionStore.reconcile).
+
+    verdict dari store adalah sumber kebenaran: tidak ditafsirkan ulang dan
+    StoreError tidak ditangkap di sini (main() memetakannya ke EXIT_REFUSED).
+    Exit 0 hanya bila mission benar-benar selesai.
+
+    R5-V1 (WP-F): the persisted mission status (DB) is reported separately
+    from the verdict of the validation NOW; a gap never yields exit 0.
+    """
+    store = _store(args)
+    try:
+        m = _mission(store, args.mission_id)
+        ws = Path(m["workspace"])
+        if not ws.is_dir():
+            raise CliError(f"workspace mission tidak ada: {ws}")
+        verdict, pending = store.reconcile(
+            args.mission_id, actor="owner", evidence_dir=str(ws / "evidence"))
+        m = _mission(store, args.mission_id)
+    finally:
+        store.close()
+    gaps = list(pending or [])
+    persisted_status = m["status"]
+    ok = verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS") and not gaps
+    # persisted: the validation verdict IS the stored status; False means the
+    # verdict is a validation-only result (e.g. STALE_COMPLETED).
+    persisted = ok and verdict == persisted_status
+    human = [f"mission {m['mission_id']}",
+             f"  status (persisted): {persisted_status}",
+             f"  verdict (validasi kini): {verdict}"]
+    if gaps:
+        human.append("  gap: " + ", ".join(gaps))
+    _emit(args, "\n".join(human),
+          {"mission_id": m["mission_id"], "status": persisted_status,
+           "persisted_status": persisted_status, "verdict": verdict,
+           "persisted": persisted, "gaps": gaps})
+    return EXIT_OK if ok else EXIT_REFUSED
 
 
 def cmd_resolve(args) -> int:
@@ -495,6 +589,21 @@ def cmd_report(args) -> int:
             raise CliError(f"laporan rusak: hash tersimpan {stored} != hitung {actual}", EXIT_REFUSED)
         if data.get("mission", {}).get("mission_id") != args.mission_id:
             raise CliError("laporan milik mission lain: identitas tidak cocok", EXIT_REFUSED)
+        # R5-V1 (WP-F follow-up): the report is a claim about the evidence
+        # at completion time. If the gate no longer holds NOW, refuse instead
+        # of serving a COMPLETED report with exit 0.
+        if MissionState(m["status"]) in (MissionState.COMPLETED,
+                                        MissionState.COMPLETED_WITH_LIMITATIONS):
+            ok_now, open_ids = mission_may_complete(
+                {t["task_id"]: TaskState(t["status"]) for t in store.tasks(args.mission_id)})
+            gaps_now = list(open_ids)
+            if ok_now:
+                gaps_now = [tid for tid, _reason in store.required_inspection_gaps(
+                    args.mission_id, str(ws / "evidence"))]
+            if gaps_now:
+                raise CliError(
+                    "laporan '%s' tidak lagi didukung evidence (STALE_COMPLETED); gap: %s"
+                    % (m["status"], ", ".join(gaps_now)), EXIT_REFUSED)
         with store.immediate():
             store._con.execute("UPDATE missions SET report_path=?, report_sha256=? WHERE mission_id=?",
                                (str(path), actual, args.mission_id))
@@ -639,7 +748,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, fn, extra in (("start", cmd_start, True), ("status", cmd_status, False),
                             ("pause", cmd_pause, False), ("resume", cmd_resume, True),
                             ("stop", cmd_stop, False), ("report", cmd_report, False),
-                            ("inspect", cmd_inspect, False)):
+                            ("inspect", cmd_inspect, False),
+                            ("reconcile", cmd_reconcile, False)):
         sp = msub.add_parser(name)
         common(sp)
         sp.add_argument("--reason", default="diminta owner")
@@ -670,7 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "mission" and not hasattr(args, "func"):
-        print(f"gunakan: {prog_name()} mission {{create,start,status,pause,resume,stop,report,inspect}}",
+        print(f"gunakan: {prog_name()} mission {{create,start,status,pause,resume,stop,report,inspect,reconcile}}",
               file=sys.stderr)
         return EXIT_USAGE
     try:
@@ -678,19 +788,17 @@ def main(argv: list[str] | None = None) -> int:
     except CliError as e:
         print(f"error: {e}", file=sys.stderr)
         return e.code
-    except Exception as e:  # noqa: BLE001
+    except (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
+              OSError, subprocess.SubprocessError) as e:  # noqa: BLE001
         # Engine refusals (TransitionError, StoreError, ...) are reported as a
         # refusal with a real message, never as a traceback.
-        from .mission.store import StoreError
-        from .mission.states import TransitionError
-        from .adapters.base import AdapterError
-        if isinstance(e, (StoreError, TransitionError, AdapterError, sqlite3.DatabaseError,
-                          OSError, subprocess.SubprocessError)):
-            # A missing runtime (OMP, REA, a shell) is an environment problem:
-            # report it structurally instead of faking execution success.
-            print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
-            return EXIT_REFUSED
-        raise
+        print(f"ditolak: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ValueError as e:  # noqa: BLE001
+        # Invalid argument values (e.g. --max-tasks -1, non-boolean manifest
+        # field) are usage errors: exit 1, never a traceback.
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
     except KeyboardInterrupt:
         return 130
 

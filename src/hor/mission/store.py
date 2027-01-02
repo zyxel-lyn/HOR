@@ -82,8 +82,50 @@ def _parse_ts(value: str) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def format_inspection_gaps(gaps: list[tuple[str, str]]) -> str:
+    """``A (reason), B (reason)`` — task ids kept first, fail-closed reasons visible."""
+    return ", ".join(f"{tid} ({reason})" for tid, reason in gaps)
+
+
 class StoreError(RuntimeError):
     """Raised for store-level contract violations."""
+
+
+class BudgetExhausted(StoreError):
+    """A bounded stop, not a failure: invocation budget or mission deadline.
+
+    The runner treats this as the legitimate end of a bounded invocation
+    (BOUNDED, exit 0), unlike every other claim refusal which is material.
+    """
+
+
+class ClaimContention(StoreError):
+    """R5-01: a transient refusal, not a defect and not a failure.
+
+    Another actor holds the task (lease, resource lock) or has moved it on
+    concurrently (status changed, dependency not yet verified). The mission
+    stays RUNNING and the work is retried on the next bounded invocation; the
+    task is never marked failed and the mission is never parked in BLOCKED.
+    """
+
+
+_SQLITE_INT_MAX = 9223372036854775807
+
+
+def _check_max_attempts(task_id: str, value) -> int:
+    """R5-01: positive integer is the contract. Booleans, decimals, null,
+    objects, arrays, numeric strings and values beyond SQLite capacity are
+    rejected with StoreError so no caller path can persist them."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StoreError(
+            f"max_attempts {task_id} harus integer positif, bukan "
+            f"{type(value).__name__}")
+    if value <= 0:
+        raise StoreError(f"max_attempts {task_id} harus positif (diberi {value})")
+    if value > _SQLITE_INT_MAX:
+        raise StoreError(
+            f"max_attempts {task_id} melebihi kapasitas penyimpanan SQLite")
+    return value
 
 
 @dataclass(frozen=True)
@@ -127,6 +169,7 @@ class MissionStore:
         self._con = sqlite3.connect(self.path, timeout=busy_timeout_ms / 1000,
                                    isolation_level=None)  # explicit transactions
         self._con.row_factory = sqlite3.Row
+        self._savepoint_n = 0
         c = self._con
         c.execute("PRAGMA foreign_keys = ON")
         c.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
@@ -146,7 +189,27 @@ class MissionStore:
 
     @contextmanager
     def immediate(self) -> Iterator[sqlite3.Connection]:
-        """BEGIN IMMEDIATE ... COMMIT, rollback on any error."""
+        """BEGIN IMMEDIATE ... COMMIT, rollback on any error.
+
+        R5-01: nesting-safe. A call made while a transaction is already open
+        uses a SAVEPOINT instead of issuing a second BEGIN, so a method that
+        owns a transaction can be composed into a larger atomic unit without
+        ``cannot start a transaction within a transaction`` and without the
+        inner scope committing or rolling back the outer one.
+        """
+        if self._con.in_transaction:
+            self._savepoint_n += 1
+            name = f"sp_{self._savepoint_n}"
+            self._con.execute(f"SAVEPOINT {name}")
+            try:
+                yield self._con
+            except BaseException:
+                self._con.execute(f"ROLLBACK TO {name}")
+                self._con.execute(f"RELEASE {name}")
+                raise
+            else:
+                self._con.execute(f"RELEASE {name}")
+            return
         self._con.execute("BEGIN IMMEDIATE")
         try:
             yield self._con
@@ -175,6 +238,16 @@ class MissionStore:
              getattr(frm, "value", frm), getattr(to, "value", to), actor, detail))
 
     # ------------------------------------------------------------- mission
+    def _insert_mission(self, mid: str, name: str, workspace: str,
+                        deadline_at: str | None, max_tasks: int | None) -> None:
+        self._con.execute(
+            "INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at,"
+            "deadline_at,max_tasks) VALUES (?,?,?,?,?,?,?,?)",
+            (mid, name, workspace, MissionState.PENDING.value, utcnow(), utcnow(),
+             deadline_at, max_tasks))
+        self._event("mission_created", "runner", mission_id=mid,
+                    to=MissionState.PENDING, detail=name)
+
     def create_mission(self, name: str, workspace: str,
                        deadline_at: str | None = None, max_tasks: int | None = None) -> str:
         """Create a mission (HOR-013).
@@ -188,13 +261,32 @@ class MissionStore:
             raise ValueError(f"max_tasks tidak boleh negatif: {max_tasks}")
         mid = str(uuid.uuid4())
         with self.immediate():
-            self._con.execute(
-                "INSERT INTO missions (mission_id,name,workspace,status,created_at,updated_at,"
-                "deadline_at,max_tasks) VALUES (?,?,?,?,?,?,?,?)",
-                (mid, name, workspace, MissionState.PENDING.value, utcnow(), utcnow(),
-                 deadline_at, max_tasks))
-            self._event("mission_created", "runner", mission_id=mid,
-                        to=MissionState.PENDING, detail=name)
+            self._insert_mission(mid, name, workspace, deadline_at, max_tasks)
+        return mid
+
+    def create_mission_with_tasks(self, name: str, workspace: str, tasks: list[dict],
+                                  deadline_at: str | None = None,
+                                  max_tasks: int | None = None) -> str:
+        """R5-01: create a mission and all of its tasks atomically.
+
+        One outer transaction (``immediate()``) owns the whole batch; each
+        ``add_task`` runs as a nested scope (SAVEPOINT). A task that fails
+        validation therefore rolls back the whole unit: no mission and no
+        earlier task is persisted.
+        """
+        if max_tasks is not None and max_tasks < 0:
+            raise ValueError(f"max_tasks tidak boleh negatif: {max_tasks}")
+        mid = str(uuid.uuid4())
+        with self.immediate():
+            self._insert_mission(mid, name, workspace, deadline_at, max_tasks)
+            for i, task in enumerate(tasks):
+                self.add_task(
+                    mid, task["task_id"], task.get("title") or task["task_id"],
+                    task["instruction"], deps=task.get("deps") or [],
+                    manifest_pos=task.get("manifest_pos", i),
+                    max_attempts=task.get("max_attempts", 2),
+                    expected_content=task.get("expected_content"),
+                    inspection_required=task.get("inspection_required", False))
         return mid
 
     def get_mission(self, mission_id: str) -> sqlite3.Row:
@@ -203,12 +295,18 @@ class MissionStore:
             raise StoreError(f"mission tidak ada: {mission_id}")
         return row
 
-    def mission_to(self, mission_id: str, new: MissionState, actor: str, reason: str = "") -> None:
+    def mission_to(self, mission_id: str, new: MissionState, actor: str, reason: str = "",
+                   *, evidence_dir: str | Path | None = None) -> None:
         """Guarded mission transition.
 
         A terminal mission never changes again. COMPLETED /
         COMPLETED_WITH_LIMITATIONS / FAILED require RECONCILING and satisfied
         requirements, so a bounded run cannot fail a resumable mission.
+
+        R5-V1: the required-inspection evidence gate is enforced HERE, inside
+        the same transaction as the transition, so no caller can bypass the
+        runner/reconcile gate by writing COMPLETED directly. FAILED stays
+        allowed: a failed mission is not a false success.
         """
         with self.immediate():
             row = self.get_mission(mission_id)
@@ -229,6 +327,11 @@ class MissionStore:
                         raise StoreError("mission tidak boleh FAILED: semua requirement terpenuhi")
                 elif not ok:
                     raise StoreError(f"mission tidak boleh {new.value}: requirement terbuka {pending}")
+                if new in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS):
+                    gaps = self.required_inspection_gaps(mission_id, evidence_dir)
+                    if gaps:
+                        raise StoreError(
+                            "required inspection belum lengkap: " + format_inspection_gaps(gaps))
             self._con.execute("UPDATE missions SET status=?, updated_at=? WHERE mission_id=?",
                               (new.value, utcnow(), mission_id))
             self._event("transition", actor, mission_id=mission_id, frm=cur, to=new, detail=reason)
@@ -270,6 +373,12 @@ class MissionStore:
             missing = [d for d in (deps or []) if d not in known]
             if missing:
                 raise StoreError(f"dependency tidak ada dalam mission: {missing}")
+            # R5-01: the store is the last line of defence, not only the CLI.
+            _check_max_attempts(task_id, max_attempts)
+            if not isinstance(inspection_required, bool):
+                raise StoreError(
+                    f"inspection_required {task_id} harus boolean, bukan "
+                    f"{type(inspection_required).__name__}")
             self._con.execute(
                 "INSERT INTO tasks (task_id,mission_id,title,instruction,deps,status,"
                 "priority,manifest_pos,assigned_agent,resource_key,max_attempts,retry_policy,"
@@ -293,9 +402,15 @@ class MissionStore:
         return r
 
     def accepted_hashes(self, task_id: str) -> list[str]:
-        """Artifact hashes already accepted for this task (reuse detection)."""
+        """Artifact hashes already accepted for this task (reuse detection).
+
+        R5-V1 (WP-F follow-up): only artifact rows count. A rea_inspection row
+        stores the DIRECTORY snapshot digest in sha256, so including it made the
+        gate treat a valid inspection subject as a reused artifact hash.
+        """
         return [row[0] for row in self._con.execute(
-            "SELECT sha256 FROM evidence WHERE task_id=? AND sha256 IS NOT NULL", (task_id,))]
+            "SELECT sha256 FROM evidence WHERE task_id=? AND sha256 IS NOT NULL "
+            "AND kind != 'rea_inspection'", (task_id,))]
 
     def tasks(self, mission_id: str) -> list[sqlite3.Row]:
         return self._con.execute(
@@ -378,36 +493,40 @@ class MissionStore:
         with self.immediate():
             t = self.get_task(task_id)
             if TaskState(t["status"]) not in (TaskState.PENDING, TaskState.READY):
-                raise StoreError(f"task tidak dapat diklaim: status {t['status']}")
+                raise ClaimContention(f"task tidak dapat diklaim: status {t['status']}")
             m = self.get_mission(t["mission_id"])
             if MissionState(m["status"]) is not MissionState.RUNNING:
                 raise StoreError(f"mission tidak RUNNING: {m['status']}")
             if m["deadline_at"] and _parse_ts(m["deadline_at"]) <= datetime.now(timezone.utc):
-                raise StoreError(f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
+                raise BudgetExhausted(
+                    f"deadline mission {m['deadline_at']} sudah lewat: claim ditolak")
             # HOR-013: max_tasks is an invocation-scoped budget. NULL = unlimited,
             # 0 = no work at all; every attempt (retries included) counts.
             if m["max_tasks"] is not None and (
                     m["max_tasks"] == 0 or m["tasks_done"] >= m["max_tasks"]):
-                raise StoreError(
+                raise BudgetExhausted(
                     f"anggaran mission habis: {m['tasks_done']}/{m['max_tasks']} task diproses")
+            # R5-01: a legacy database may still hold a non-integer budget. Refuse
+            # the claim in a controlled way instead of raising TypeError later.
+            _check_max_attempts(task_id, t["max_attempts"])
             if t["attempts"] >= t["max_attempts"]:
                 raise StoreError(
                     f"task {task_id}: percobaan habis ({t['attempts']}/{t['max_attempts']})")
             live = self._con.execute(
                 "SELECT task_id, expires_at FROM leases WHERE task_id=?", (task_id,)).fetchone()
             if live:
-                raise StoreError(f"task masih di-lease sampai {live['expires_at']}")
+                raise ClaimContention(f"task masih di-lease sampai {live['expires_at']}")
             # Dependencies must be VERIFIED.
             deps = json.loads(t["deps"] or "[]")
             for d in deps:
                 dr = self._con.execute("SELECT status FROM tasks WHERE task_id=?", (d,)).fetchone()
                 if dr is None or TaskState(dr["status"]) is not TaskState.VERIFIED:
-                    raise StoreError(f"dependency {d} belum VERIFIED ({dr['status'] if dr else 'hilang'})")
+                    raise ClaimContention(f"dependency {d} belum VERIFIED ({dr['status'] if dr else 'hilang'})")
             if t["resource_key"]:
                 held = self._con.execute("SELECT task_id FROM resource_locks WHERE resource_key=?",
                                         (t["resource_key"],)).fetchone()
                 if held:
-                    raise StoreError(f"resource {t['resource_key']} dikunci oleh {held['task_id']}")
+                    raise ClaimContention(f"resource {t['resource_key']} dikunci oleh {held['task_id']}")
 
             attempt = t["attempts"] + 1
             token = self._next_fencing_token(task_id)
@@ -1015,13 +1134,177 @@ class MissionStore:
                 (status, error, utcnow(), status, utcnow(), mission_id, kind, key))
 
     # --------------------------------------------------------------- final
-    def reconcile(self, mission_id: str, actor: str = "runner") -> tuple[str, list[str]]:
-        """Final reconciliation against the requirement manifest."""
+    def missing_required_inspections(self, mission_id: str,
+                                     evidence_dir: str | Path | None = None) -> list[str]:
+        """Tasks that REQUIRE an inspection but have no valid persisted REA evidence.
+
+        R5-V1 (F-02/F-03/VI-03/VI-04): the ONE shared gate used by every
+        finalization path (runner normal path, runner fast path, reconcile).
+        The persistent policy (``tasks.inspection_required``) is the base; a
+        persisted run manifest can only ADD a requirement, never remove one.
+        Evidence counts only when it is bound to this mission, this task and the
+        run that ACTUALLY underlies the task's VERIFIED status (WP-D:
+        ``tasks.verification_id`` -> ``verifications.run_id`` ->
+        ``runs.run_id``, and the evidence row's own ``e.run_id = v.run_id``).
+        A missing verification row or a NULL ``v.run_id`` yields no joinable
+        row, which is a GAP (fail-closed); "latest run" or "largest token" is
+        never used as a substitute for the authoritative link. The evidence
+        must be on an EXITED run of that task/mission, carry a 64-hex sha256,
+        a ``rea:`` source and a fencing token equal to the token of that run
+        itself
+        (B-05: any non-null integer used to satisfy the gate). The run's own
+        token is the binding, never ``fencing_counters.last_token`` (a later
+        attempt raises the counter) and never a live lease (the lease is gone
+        before REA attaches evidence). Unreadable or foreign manifests are
+        skipped and never lower the gate.
+
+        WP-E: the evidence is also verified against disk (``note`` JSON,
+        subject snapshot, MANIFEST.json, members, artifact hash and optional
+        membership_digest); a missing, unreadable or inconsistent snapshot is
+        a gap with a reportable reason (see ``required_inspection_gaps``).
+        """
+        return [tid for tid, _reason in self.required_inspection_gaps(mission_id, evidence_dir)]
+
+    def required_inspection_gaps(self, mission_id: str,
+                                 evidence_dir: str | Path | None = None) -> list[tuple[str, str]]:
+        """``missing_required_inspections`` with the fail-closed reason per task."""
+        import re as _re
+
+        if evidence_dir is None:
+            evidence_dir = Path(self.get_mission(mission_id)["workspace"]) / "evidence"
+        manifest_path = Path(evidence_dir) / "manifests"
+        sha_ok = _re.compile(r"^[0-9a-fA-F]{64}$")
+        missing: list[tuple[str, str]] = []
+        for row in self.tasks(mission_id):
+            if row["status"] != TaskState.VERIFIED.value:
+                continue
+            required = bool(row["inspection_required"])
+            if not required and manifest_path.is_dir():
+                for f in manifest_path.glob("*.json"):
+                    try:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("mission_id") not in (None, mission_id):
+                        continue
+                    if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
+                        required = True
+                        break
+            if not required:
+                continue
+            # WP-D attempt binding: the evidence must belong to the run the
+            # task's verification record points at. Inner joins make a missing
+            # verification row or a NULL verifications.run_id a GAP.
+            rows = self._con.execute(
+                "SELECT e.sha256, e.source, e.fencing_token, e.note, e.path AS ev_path, "
+                "e.run_id AS ev_run_id, v.artifact_sha256 AS verified_sha256, "
+                "t.artifact_path, t.artifact_sha256 AS task_artifact_sha256, "
+                "r.run_id AS run_run_id, r.fencing_token AS run_token "
+                "FROM evidence e "
+                "JOIN tasks t ON t.task_id = e.task_id "
+                "JOIN verifications v ON v.verification_id = t.verification_id "
+                "JOIN runs r ON r.run_id = v.run_id "
+                "WHERE e.task_id=? AND e.kind='rea_inspection' AND e.mission_id=? "
+                "AND e.run_id IS NOT NULL AND v.run_id IS NOT NULL "
+                "AND e.run_id = v.run_id AND v.task_id = t.task_id "
+                "AND r.mission_id=? AND r.task_id=e.task_id "
+                "AND r.status='EXITED' AND e.fencing_token = r.fencing_token",
+                (row["task_id"], mission_id, mission_id)).fetchall()
+            valid = False
+            reason = "tidak ada evidence rea_inspection yang terikat ke run VERIFIED"
+            workspace = str(self.get_mission(mission_id)["workspace"])
+            for ev in rows:
+                sha = ev["sha256"]
+                source = ev["source"]
+                if ev["fencing_token"] is None:
+                    reason = "evidence rea_inspection tanpa fencing token"
+                    continue
+                if not isinstance(sha, str) or not sha_ok.match(sha):
+                    reason = "sha256 evidence bukan 64-hex"
+                    continue
+                if not isinstance(source, str) or not source.startswith("rea:"):
+                    reason = "source evidence bukan rea:*"
+                    continue
+                problem = self._inspection_evidence_problem(
+                    ev, row["task_id"], workspace, evidence_dir)
+                if problem is not None:
+                    reason = problem
+                    continue
+                valid = True
+                break
+            if not valid:
+                missing.append((row["task_id"], reason))
+        return missing
+
+    def _inspection_evidence_problem(self, ev, task_id: str, workspace: str,
+                                     evidence_dir) -> str | None:
+        """WP-E: verify one persisted rea_inspection row against disk.
+
+        ``note`` is the inspection JSON; the subject snapshot it names must be
+        present, intact and match the artifact NOW (fail-closed with a reason).
+        """
+        from .inspection_evidence import inspection_problem
+        note = ev["note"]
+        if not isinstance(note, str) or not note.strip():
+            return "note evidence kosong"
+        try:
+            inspection = json.loads(note)
+        except ValueError:
+            return "note bukan JSON yang valid"
+        artifact = ev["artifact_path"]
+        if not artifact:
+            return "artefak task tidak tercatat"
+        # WP-E: evidence.path is the artifact path recorded by the runner.
+        # It must name the task artifact NOW: a missing or foreign path is
+        # a gap, never a row that is accepted because the sha looks right.
+        ev_path = ev["ev_path"]
+        if not isinstance(ev_path, str) or not ev_path:
+            return "evidence tanpa path artefak"
+        try:
+            same = Path(ev_path).resolve() == Path(artifact).resolve()
+            readable = Path(ev_path).is_file() and Path(ev_path).stat().st_size >= 0
+            Path(ev_path).read_bytes()
+        except OSError:
+            return "evidence path tidak dapat dibaca di disk"
+        if not readable:
+            return "evidence path tidak ada di disk atau bukan file"
+        if not same:
+            return "evidence path bukan artefak task yang diinspeksi"
+        return inspection_problem(
+            inspection, task_id=task_id, artifact=artifact,
+            mission_id=self.get_task(task_id)["mission_id"],
+            run_id=ev["run_run_id"], fencing_token=ev["run_token"],
+            artifact_sha256=ev["task_artifact_sha256"] or ev["verified_sha256"],
+            known_hashes=self.accepted_hashes(task_id),
+            workspace=workspace, evidence_dir=str(evidence_dir))
+
+    def reconcile(self, mission_id: str, actor: str = "runner",
+                  evidence_dir: str | Path | None = None) -> tuple[str, list[str]]:
+        """Final reconciliation against the requirement manifest.
+
+        R5-V1 (WP-F): a terminal mission is never rewritten (no UPDATE, no
+        event), but its persisted status is not a verdict on the evidence
+        NOW. COMPLETED / COMPLETED_WITH_LIMITATIONS are re-checked read-only
+        against the same gate; a gap or open requirement returns
+        ``STALE_COMPLETED`` with the gap ids. FAILED / STOPPED stay as they are.
+        """
         with self.immediate():
             m = self.get_mission(mission_id)
             cur = MissionState(m["status"])
             if cur in _MISSION_TERMINAL:
                 # Never overwrite a terminal state (STOPPED/FAILED/COMPLETED...).
+                if cur in (MissionState.COMPLETED, MissionState.COMPLETED_WITH_LIMITATIONS):
+                    required = {row["task_id"]: TaskState(row["status"])
+                                for row in self.tasks(mission_id)}
+                    ok, pending = mission_may_complete(required)
+                    gaps = list(pending)
+                    if ok:
+                        gaps = [tid for tid, _reason in
+                                self.required_inspection_gaps(mission_id, evidence_dir)]
+                    if gaps:
+                        return "STALE_COMPLETED", gaps
                 return cur.value, []
             if cur not in _RECONCILABLE:
                 mission(cur, MissionState.RECONCILING)  # legal table
@@ -1041,6 +1324,19 @@ class MissionStore:
                             detail="belum final: " + ",".join(resumable))
                 return "INCOMPLETE", resumable
             ok, pending = mission_may_complete(required)
+            if ok:
+                # R5-V1 (F-03): a mission that requires an inspection never
+                # becomes COMPLETED without valid persisted inspection evidence.
+                # Stay in RECONCILING and name the gap; a later reconcile after
+                # the evidence exists completes normally.
+                gap_pairs = self.required_inspection_gaps(mission_id, evidence_dir)
+                gaps = [tid for tid, _reason in gap_pairs]
+                if gaps:
+                    self._event("reconciliation", actor, mission_id=mission_id,
+                                to=MissionState.RECONCILING,
+                                detail="required inspection belum lengkap: "
+                                       + format_inspection_gaps(gap_pairs))
+                    return "BLOCKED", gaps
             final = MissionState.COMPLETED if ok else MissionState.FAILED
             self._con.execute("UPDATE missions SET status=?, updated_at=?, reconciled_at=?, "
                               "completed_at=? WHERE mission_id=?",

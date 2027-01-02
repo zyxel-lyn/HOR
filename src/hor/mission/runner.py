@@ -25,7 +25,8 @@ from typing import Callable, Protocol
 
 from .selection import TaskView, select_next
 from .states import MissionState, TaskState
-from .store import Claim, MissionStore, RunFacts
+from .store import (BudgetExhausted, Claim, ClaimContention, MissionStore, RunFacts,
+                    format_inspection_gaps)
 from hor.adapters.base import process_identity
 from .worker import Outcome, RetryPolicy, WorkerRequest, WorkerResult
 from .verify import Reviewer, VerificationRequest, machine_verify
@@ -86,6 +87,7 @@ class RunnerResult:
     recovery: RecoveryPlan | None = None
     recovery_actions: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    material_failure: bool = False
 
 
 class MissionRunner:
@@ -132,6 +134,14 @@ class MissionRunner:
             self.store.mission_to(mission_id, MissionState.RUNNING, "runner", "mulai")
         elif MissionState(m["status"]) is MissionState.COMPLETED:
             # Nothing left to execute: only the report/receipt may be missing.
+            # R5-V1 (F-02/C3): the shared gate still runs before ANY report is
+            # written: a mission that requires an inspection is never reported
+            # COMPLETED without its valid persisted evidence.
+            gaps = self._inspection_gaps(mission_id)
+            if gaps:
+                res.status = "BLOCKED"
+                res.reason = "required inspection belum lengkap: " + format_inspection_gaps(gaps)
+                return res
             res.status = "COMPLETED"
             res.report_path = self._write_report(res)
             return res
@@ -208,9 +218,27 @@ class MissionRunner:
                         tid, adapter=str(getattr(self.adapter.kind, "value", self.adapter.kind)),
                         provider_model=self.provider_model, owner_pid=runner_pid,
                         owner_created_epoch_ms=runner_created)
+                except BudgetExhausted as e:
+                    # R5-01: a bounded stop is not a failure. The invocation
+                    # budget or the mission deadline really did end this round.
+                    res.reason = res.reason or f"claim {tid} ditolak: {e}"
+                    break
+                except ClaimContention as e:
+                    # R5-01: transient contention (lease held, concurrent state
+                    # change, dependency not yet verified, resource lock). The
+                    # mission stays RUNNING so the next invocation retries; it
+                    # is never parked in BLOCKED for someone else's lease.
+                    res.reason = res.reason or f"claim {tid} ditunda: {e}"
+                    res.notes.append(f"contention {tid}: {e}")
+                    break
                 except Exception as e:  # noqa: BLE001
+                    # R5-01: a material claim refusal (attempt budget exhausted,
+                    # malformed legacy row, lease held) must not be reported as a
+                    # successful bounded run. Persist BLOCKED, the only resumable
+                    # holding state, and return non-zero from the CLI.
                     res.status = "BLOCKED"
                     res.reason = f"claim {tid} gagal: {e}"
+                    res.material_failure = True
                     break
                 self._log(res, tid, "READY", "CLAIMED")
 
@@ -332,18 +360,34 @@ class MissionRunner:
             self._worker = None
 
         # reconcile + one durable report
-        verdict, pending = self.store.reconcile(mission_id)
+        verdict, pending = self.store.reconcile(mission_id, evidence_dir=self.evidence_dir)
+        # R5-V1 (F-02/F-03): one shared gate decides finalization. Gaps mean
+        # BLOCKED and no report, whatever verdict reconcile returned.
+        gate_gaps = self._inspection_gaps(mission_id)
+        if gate_gaps:
+            res.status = "BLOCKED"
+            res.reason = "required inspection belum lengkap: " + format_inspection_gaps(gate_gaps)
+            return res
+        if res.material_failure and verdict not in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS",
+                                                    "FAILED"):
+            # R5-01: a material claim refusal is NOT a bounded stop. Reconciling
+            # alone leaves the mission RUNNING and the CLI would exit 0 (false
+            # success), so the failure is persisted as BLOCKED with its reason;
+            # recovery stays an explicit owner decision (BLOCKED -> RUNNING).
+            res.status = "BLOCKED"
+            res.reason = res.reason or "claim ditolak secara material"
+            try:
+                self.store.mission_to(mission_id, MissionState.BLOCKED, "runner",
+                                      res.reason[:500])
+            except Exception as e:  # noqa: BLE001
+                res.notes.append(f"persist BLOCKED gagal: {e}")
+            return res
         res.status = verdict
         if pending and verdict != "INCOMPLETE":
             res.reason = "pending: " + ",".join(pending)
         if verdict in ("COMPLETED", "COMPLETED_WITH_LIMITATIONS"):
-            # HOR-039: no report is marked delivered unless every required
-            # inspection is persisted for every verified task.
-            missing = self._missing_required_inspections(mission_id)
-            if missing:
-                res.status = "BLOCKED"
-                res.reason = "required inspection belum lengkap: " + ",".join(missing)
-                return res
+            # HOR-039: the shared gate above already proved every required
+            # inspection is persisted before any report is written.
             res.report_path = self._write_report(res)
         if res.status == "INCOMPLETE":
             res.status = "BOUNDED"
@@ -443,94 +487,14 @@ class MissionRunner:
         Every required identity is REQUIRED: a missing field is a refusal, not a
         field that is skipped. Nothing is invented on REA's behalf.
         """
-        import hashlib
-        import re
+        from .inspection_evidence import inspection_problem
 
-        if not isinstance(inspection, dict):
-            return "bukan object"
-        required = ("evidence_id", "inspection_result", "task_id", "mission_id", "run_id",
-                    "fencing_token", "inspector", "operation", "subject_path", "subject_sha256")
-        missing = [f for f in required if inspection.get(f) in (None, "")]
-        if missing:
-            return f"field wajib hilang: {','.join(missing)}"
-        result = str(inspection["inspection_result"]).lower()
-        if result not in ("ok", "success", "passed", "complete", "complete-within-view"):
-            return f"hasil inspeksi bukan keberhasilan ({result})"
-        if inspection["inspector"] != "rea":
-            return f"inspector bukan rea ({inspection['inspector']!r})"
-        if str(inspection["operation"]) != "inspect_artifact":
-            return f"operation bukan inspect_artifact ({inspection['operation']!r})"
-        if inspection["task_id"] != tid:
-            return f"task_id tidak cocok ({inspection['task_id']!r} != {tid!r})"
-        for field, want in (("mission_id", claim.mission_id), ("run_id", claim.run_id),
-                            ("fencing_token", claim.fencing_token)):
-            if str(inspection[field]) != str(want):
-                return f"{field} tidak cocok ({inspection[field]!r} != {want!r})"
-        sha = inspection["subject_sha256"]
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
-            return "subject_sha256 bukan SHA-256 heksadesimal 64 karakter"
-        known = {verdict.artifact_sha256} | set(self.store.accepted_hashes(tid))
-        if sha.lower() in known:
-            return "subject hash sama dengan artefak/hash yang sudah diterima: evidence stale atau reused"
-        subject = Path(str(inspection["subject_path"]))
-        try:
-            subject.resolve().relative_to(Path(self.workspace).resolve())
-        except ValueError:
-            return "subject di luar workspace"
-        ev_root = Path(self.evidence_dir).resolve()
-        try:
-            subject.resolve().relative_to(ev_root)
-            return "subject berada di folder evidence, bukan artefak target"
-        except ValueError:
-            pass
-        if subject.resolve() == Path(artifact).resolve():
-            return "subject adalah artefak task itu sendiri, bukan pemeriksaan independen"
-        # Membership: the subject manifest must contain exactly this artifact.
-        manifest_file = subject / "MANIFEST.json"
-        if not manifest_file.is_file():
-            return "subject tanpa MANIFEST.json: keanggotaan tidak dapat dibuktikan"
-        try:
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return "MANIFEST.json tidak valid"
-        members = manifest.get("members")
-        if not isinstance(members, list) or not members:
-            return "manifest subject tanpa daftar anggota"
-        artifact_sha = hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
-        artifact_size = Path(artifact).stat().st_size
-        # The manifest is a claim, not proof: every listed member must EXIST in
-        # the snapshot with the recorded path, size and SHA-256.
-        listed: dict[str, dict] = {}
-        for m in members:
-            if not isinstance(m, dict) or not m.get("path") or not m.get("sha256"):
-                return "entri manifest subject malformed"
-            listed[str(m["path"]).replace("\\", "/")] = m
-        if not any(m.get("sha256") == artifact_sha and int(m.get("bytes", -1)) == artifact_size
-                   for m in listed.values()):
-            return "artefak tidak ada di dalam subject manifest (keanggotaan tidak terbukti)"
-        actual: dict[str, dict] = {}
-        for f in sorted(subject.rglob("*")):
-            if f.is_file() and f.name != "MANIFEST.json":
-                rel = f.relative_to(subject).as_posix()
-                data = f.read_bytes()
-                actual[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
-        missing = sorted(set(listed) - set(actual))
-        if missing:
-            return f"file di manifest subject HILANG dari snapshot: {missing}"
-        extra = sorted(set(actual) - set(listed))
-        if extra:
-            return f"file di snapshot tidak tercatat di manifest: {extra}"
-        for rel, real in actual.items():
-            want = listed[rel]
-            if real["sha256"] != str(want["sha256"]).lower():
-                return f"isi file BERUBAH: {rel} (manifest {str(want['sha256'])[:12]} != aktual {real['sha256'][:12]})"
-            if int(want.get("bytes", -1)) != real["bytes"]:
-                return f"ukuran file berbeda: {rel} (manifest {want.get('bytes')} != aktual {real['bytes']})"
-        if manifest.get("run_id") not in (None, claim.run_id):
-            return "manifest subject milik run lain"
-        if manifest.get("artifact_sha256") not in (None, artifact_sha):
-            return "hash artefak di manifest berbeda dengan artefak sekarang"
-        return None
+        return inspection_problem(
+            inspection, task_id=tid, artifact=artifact, mission_id=claim.mission_id,
+            run_id=claim.run_id, fencing_token=claim.fencing_token,
+            artifact_sha256=verdict.artifact_sha256,
+            known_hashes=list(self.store.accepted_hashes(tid)),
+            workspace=self.workspace, evidence_dir=self.evidence_dir)
 
     def _reject(self, res: "RunnerResult", tid: str, reason: str) -> None:
         """Record a verification refusal without ever raising past the runner."""
@@ -680,27 +644,12 @@ class MissionRunner:
         return self._artifacts.get(task_id)
 
     def _missing_required_inspections(self, mission_id: str) -> list[str]:
-        """Tasks that require an inspection but have no persisted REA evidence."""
-        missing: list[str] = []
-        for row in self.store.tasks(mission_id):
-            if row["status"] != TaskState.VERIFIED.value:
-                continue
-            manifest_path = Path(self.evidence_dir) / "manifests"
-            required = False
-            if manifest_path.is_dir():
-                for f in manifest_path.glob("*.json"):
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                    if data.get("task_id") == row["task_id"] and data.get("inspection_required"):
-                        required = True
-                        break
-            if not required:
-                continue
-            has_evidence = self.store._con.execute(
-                "SELECT COUNT(*) FROM evidence WHERE task_id=? AND kind='rea_inspection'",
-                (row["task_id"],)).fetchone()[0]
-            if not has_evidence:
-                missing.append(row["task_id"])
-        return missing
+        """Thin delegate: the shared gate lives in MissionStore (R5-V1)."""
+        return self.store.missing_required_inspections(mission_id, self.evidence_dir)
+
+    def _inspection_gaps(self, mission_id: str) -> list[tuple[str, str]]:
+        """Shared gate with the fail-closed reason per task (WP-E)."""
+        return self.store.required_inspection_gaps(mission_id, self.evidence_dir)
 
     def _write_report(self, res: RunnerResult) -> str:
         """One durable report built from the WHOLE mission, written atomically."""
